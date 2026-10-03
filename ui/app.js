@@ -583,7 +583,7 @@ async function fetchStatus() {
       setAgentState('ringing');
     } else if (!STATE.isRinging && STATE.agentState === 'ringing') {
       setAgentState('idle');
-    } else if (data.agent_state && STATE.agentState !== 'ringing') {
+    } else if (!isAwaitingCommand && data.agent_state && STATE.agentState !== 'ringing') {
       setAgentState(data.agent_state);
     }
   } catch (err) {
@@ -629,13 +629,18 @@ DOM.btnTestAlarm.addEventListener('click', async () => {
 });
 
 DOM.btnStopAlarm.addEventListener('click', async () => {
-  setAgentState('idle');
   const greeting = getActiveGreeting();
   appendChatMessage('user', 'Dismiss Alarm');
-  appendChatMessage('bot', `${greeting} ${STATE.userTitle}, alarm turned off. How can I assist you?`);
+  const ack = `${greeting} ${STATE.userTitle}, alarm turned off. How can I assist you?`;
+  appendChatMessage('bot', ack);
+  setAgentState('speaking');
+  speakBrowserSpeech(ack);
   try {
     await fetch('/api/stop-alarm', { method: 'POST' });
   } catch (e) {}
+  setTimeout(() => {
+    startAwaitingCommand(15);
+  }, 2200);
 });
 
 DOM.btnFetchNews.addEventListener('click', async () => {
@@ -789,6 +794,8 @@ DOM.chatForm.addEventListener('submit', async (e) => {
   const text = DOM.chatInput.value.trim();
   if (!text) return;
 
+  cancelAwaitingCommand();
+
   DOM.chatInput.value = '';
   appendChatMessage('user', text);
   setAgentState('thinking');
@@ -802,11 +809,35 @@ DOM.chatForm.addEventListener('submit', async (e) => {
     });
     const data = await res.json();
     removeTypingIndicator();
-    setAgentState('speaking');
-    appendChatMessage('bot', data.reply);
-    setTimeout(() => {
-      if (STATE.agentState === 'speaking') setAgentState('idle');
-    }, 4000);
+
+    if (data.reply) {
+      appendChatMessage('bot', data.reply);
+      setAgentState('speaking');
+
+      const isWakeReply = (
+        data.is_wake ||
+        data.await_command_seconds > 0 ||
+        data.reply.toLowerCase().includes('i am awake') ||
+        data.reply.toLowerCase().includes('how may i help you') ||
+        data.reply.toLowerCase().includes('how can i help you')
+      );
+
+      if (isWakeReply) {
+        const words = data.reply.split(' ').length;
+        const readDuration = Math.max(2000, Math.min(words * 240, 6000));
+        setTimeout(() => {
+          startAwaitingCommand(15);
+        }, readDuration);
+      } else {
+        const words = data.reply.split(' ').length;
+        const readDuration = Math.max(3000, Math.min(words * 260, 15000));
+        setTimeout(() => {
+          if (STATE.agentState === 'speaking') setAgentState('idle');
+        }, readDuration);
+      }
+    } else {
+      setAgentState('idle');
+    }
   } catch (err) {
     removeTypingIndicator();
     setAgentState('idle');
@@ -814,9 +845,118 @@ DOM.chatForm.addEventListener('submit', async (e) => {
   }
 });
 
-// Browser Microphone Speech Recognition (Web Speech API)
+// ==============================================================================
+// 8. VOICE COMMAND & 15-SECOND AWAITING ENGINE
+// ==============================================================================
 let speechRecognizer = null;
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+let awaitCommandInterval = null;
+let awaitCommandTimer = null;
+let awaitCommandCountdown = 0;
+let isAwaitingCommand = false;
+
+function speakBrowserSpeech(text) {
+  try {
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.0;
+      u.pitch = 1.0;
+      window.speechSynthesis.speak(u);
+    }
+  } catch (e) {}
+}
+
+function startAwaitingCommand(seconds = 15) {
+  cancelAwaitingCommand();
+
+  isAwaitingCommand = true;
+  awaitCommandCountdown = seconds;
+
+  stopWakeWordListening();
+  startListening();
+  setAgentState('listening');
+
+  if (DOM.agentStateBadge) {
+    DOM.agentStateBadge.classList.add('awaiting-command');
+  }
+  if (DOM.agentStateLabel) {
+    DOM.agentStateLabel.textContent = `🎙️ AWAITING BOSS COMMAND (${awaitCommandCountdown}s)...`;
+  }
+  if (DOM.footerSpokenStatus) {
+    DOM.footerSpokenStatus.textContent = `Waiting for command... (${awaitCommandCountdown}s before standby)`;
+  }
+  if (DOM.chatInput) {
+    DOM.chatInput.placeholder = `Listening... Speak or type your command (${awaitCommandCountdown}s)`;
+    DOM.chatInput.focus();
+  }
+
+  awaitCommandInterval = setInterval(() => {
+    awaitCommandCountdown--;
+    if (awaitCommandCountdown > 0) {
+      if (DOM.agentStateLabel && STATE.agentState === 'listening') {
+        DOM.agentStateLabel.textContent = `🎙️ AWAITING BOSS COMMAND (${awaitCommandCountdown}s)...`;
+      }
+      if (DOM.footerSpokenStatus && STATE.agentState === 'listening') {
+        DOM.footerSpokenStatus.textContent = `Waiting for command... (${awaitCommandCountdown}s before standby)`;
+      }
+      if (DOM.chatInput) {
+        DOM.chatInput.placeholder = `Listening... Speak or type your command (${awaitCommandCountdown}s)`;
+      }
+    } else {
+      cancelAwaitingCommand();
+      handleStandbyTimeout();
+    }
+  }, 1000);
+}
+
+function cancelAwaitingCommand() {
+  if (awaitCommandInterval) {
+    clearInterval(awaitCommandInterval);
+    awaitCommandInterval = null;
+  }
+  if (awaitCommandTimer) {
+    clearTimeout(awaitCommandTimer);
+    awaitCommandTimer = null;
+  }
+  isAwaitingCommand = false;
+  awaitCommandCountdown = 0;
+  if (DOM.agentStateBadge) {
+    DOM.agentStateBadge.classList.remove('awaiting-command');
+  }
+  if (DOM.chatInput) {
+    DOM.chatInput.placeholder = `Type or speak a message for ${STATE.userTitle}...`;
+  }
+}
+
+async function handleStandbyTimeout() {
+  console.log('[Awaiting Command]: 15s timeout reached without user command. Entering standby.');
+  stopListening();
+
+  const standbyMsg = `No command received. Going to standby now, ${STATE.userTitle}.`;
+  appendChatMessage('bot', standbyMsg);
+  setAgentState('speaking');
+
+  if (DOM.agentStateLabel) {
+    DOM.agentStateLabel.textContent = '🗣️ NOTIFYING STANDBY TRANSITION...';
+  }
+  if (DOM.footerSpokenStatus) {
+    DOM.footerSpokenStatus.textContent = `Announcing standby to ${STATE.userTitle}...`;
+  }
+
+  speakBrowserSpeech(standbyMsg);
+  try {
+    await fetch('/api/standby', { method: 'POST' });
+  } catch (e) {}
+
+  setTimeout(() => {
+    setAgentState('idle');
+    DOM.agentStateLabel.textContent = 'STANDBY • MONITORING ROUTINES';
+    DOM.footerSpokenStatus.textContent = `AI Standby • Ready to assist ${STATE.userTitle}`;
+    startWakeWordListening();
+  }, 2600);
+}
 
 if (SpeechRecognition) {
   speechRecognizer = new SpeechRecognition();
@@ -834,16 +974,33 @@ if (SpeechRecognition) {
 
   speechRecognizer.onresult = (event) => {
     const transcript = event.results[0][0].transcript;
+    cancelAwaitingCommand();
     DOM.chatInput.value = transcript;
     DOM.chatForm.dispatchEvent(new Event('submit'));
   };
 
-  speechRecognizer.onerror = () => {
-    stopListening();
+  speechRecognizer.onerror = (e) => {
+    if (isAwaitingCommand && awaitCommandCountdown > 0 && e.error !== 'not-allowed') {
+      setTimeout(() => {
+        if (isAwaitingCommand && awaitCommandCountdown > 0 && !STATE.isListeningMic) {
+          try { speechRecognizer.start(); } catch (err) {}
+        }
+      }, 400);
+    } else {
+      stopListening();
+    }
   };
 
   speechRecognizer.onend = () => {
-    stopListening();
+    if (isAwaitingCommand && awaitCommandCountdown > 0) {
+      setTimeout(() => {
+        if (isAwaitingCommand && awaitCommandCountdown > 0 && !STATE.isListeningMic) {
+          try { speechRecognizer.start(); } catch (e) {}
+        }
+      }, 200);
+    } else {
+      stopListening();
+    }
   };
 }
 
@@ -863,24 +1020,30 @@ function stopListening() {
   DOM.chatMicBtn.classList.remove('listening');
   DOM.btnVoiceMic.classList.remove('btn-primary');
   DOM.micLabel.textContent = 'Talk to Bot';
-  if (STATE.agentState === 'listening') setAgentState('idle');
-  // Resume background wake word listening
-  setTimeout(startWakeWordListening, 500);
+  if (STATE.agentState === 'listening' && !isAwaitingCommand) setAgentState('idle');
+  // Resume background wake word listening unless actively waiting for command
+  if (!isAwaitingCommand) {
+    setTimeout(startWakeWordListening, 500);
+  }
 }
 
 DOM.chatMicBtn.addEventListener('click', () => {
-  if (STATE.isListeningMic) {
+  if (STATE.isListeningMic || isAwaitingCommand) {
+    cancelAwaitingCommand();
     if (speechRecognizer) speechRecognizer.stop();
+    stopListening();
   } else {
-    startListening();
+    startAwaitingCommand(15);
   }
 });
 
 DOM.btnVoiceMic.addEventListener('click', () => {
-  if (STATE.isListeningMic) {
+  if (STATE.isListeningMic || isAwaitingCommand) {
+    cancelAwaitingCommand();
     if (speechRecognizer) speechRecognizer.stop();
+    stopListening();
   } else {
-    startListening();
+    startAwaitingCommand(15);
   }
 });
 
@@ -933,8 +1096,8 @@ function activateAgentByWakeWord(heardText = '', commandAfterWake = '') {
     DOM.chatForm.dispatchEvent(new Event('submit'));
     setTimeout(() => { isActivatingFromWake = false; }, 2000);
   } else {
-    // User said "Hello Jad", bot replies "How may I help you Boss?", then listens for prompt!
-    const wakeReply = `How may I help you ${STATE.userTitle}?`;
+    // User said wake phrase, bot replies with default message, then waits 10-15s for command!
+    const wakeReply = `Yes ${STATE.userTitle}, I am awake. How may I help you?`;
     appendChatMessage('bot', wakeReply);
     setAgentState('speaking');
 
@@ -945,11 +1108,13 @@ function activateAgentByWakeWord(heardText = '', commandAfterWake = '') {
       body: JSON.stringify({ text: wakeReply }),
     }).catch(() => {});
 
-    // After acknowledgment, automatically start listening for user's prompt!
+    speakBrowserSpeech(wakeReply);
+
+    // After acknowledgment finishes speaking, wait 10-15 seconds for user command!
     setTimeout(() => {
       isActivatingFromWake = false;
-      startListening();
-    }, 1800);
+      startAwaitingCommand(15);
+    }, 2200);
   }
 }
 
@@ -975,11 +1140,14 @@ function initWakeWordListener() {
         transcript.includes('hello chad') ||
         transcript.includes('hey chad') ||
         transcript.includes('hello chat') ||
+        transcript.includes('are you awake') ||
+        transcript.includes('you awake') ||
+        transcript.includes('wake up') ||
         /\bjad\b/i.test(transcript)
       );
 
       if (isWake) {
-        const match = transcript.match(/(?:hello|hey|hi)?\s*(?:jad|chad|chat)\s*(.*)/i);
+        const match = transcript.match(/(?:hello|hey|hi)?\s*(?:jad|chad|chat|wake up|are you awake)\s*(.*)/i);
         const followUp = match && match[1] ? match[1].trim() : '';
 
         try { wakeWordRecognizer.stop(); } catch (e) {}

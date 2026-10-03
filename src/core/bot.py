@@ -45,6 +45,60 @@ class WakeUpBot:
         # Custom user-defined alarm override (if None, follows 6:30 AM weekdays / 7:00 AM Sunday)
         self.custom_alarm_hour: Optional[int] = None
         self.custom_alarm_minute: Optional[int] = None
+        
+        # Initialize new services
+        self._init_services()
+
+    def _init_services(self):
+        """Initialize all optional advanced services."""
+        try:
+            from src.services.reminders import ReminderService
+            self.reminders = ReminderService(alert_callback=self._reminder_callback)
+        except Exception as e:
+            print(f"Reminders disabled: {e}")
+            self.reminders = None
+
+        try:
+            from src.services.memory import MemoryService
+            self.memory = MemoryService()
+        except Exception:
+            self.memory = None
+
+        try:
+            from src.services.search import SearchService
+            self.search = SearchService()
+        except Exception:
+            self.search = None
+
+        try:
+            from src.services.expenses import ExpenseService
+            self.expenses = ExpenseService()
+        except Exception:
+            self.expenses = None
+
+        try:
+            from src.services.calendar_service import CalendarService
+            self.calendar = CalendarService()
+        except Exception:
+            self.calendar = None
+
+        try:
+            from src.services.places import PlacesService
+            self.places = PlacesService()
+        except Exception:
+            self.places = None
+
+        try:
+            from src.services.rag import DocumentRAGService
+            self.rag = DocumentRAGService()
+        except Exception:
+            self.rag = None
+
+    def _reminder_callback(self, reminder_id: int, task_text: str):
+        """Callback when a scheduled reminder is triggered."""
+        self.alarm.start_ringing()
+        self.voice.speak(f"Reminder alert! {USER_TITLE}, you asked me to remind you to: {task_text}")
+        self.alarm.stop_ringing()
 
     def speak_welcome_greeting(self, blocking: bool = True) -> str:
         """Speaks the opening greeting based on local time: 'Good morning/noon/afternoon/evening Boss, how may I help you?'"""
@@ -57,6 +111,25 @@ class WakeUpBot:
         if self.voice.is_wake_word(user_text):
             return WAKE_RESPONSE
         return None
+
+    def execute_voice_command(self, command: str) -> str:
+        """Executes a voice command and returns the reply text."""
+        cleaned = command.lower().strip()
+        if any(w in cleaned for w in ["news", "headline", "headlines", "latest"]):
+            return get_morning_news_speech()
+        elif any(w in cleaned for w in ["weather", "temperature", "forecast"]):
+            weather_data = get_current_weather()
+            return weather_data.get("spoken_text", "Weather is clear.")
+        elif any(w in cleaned for w in ["tasks", "todo", "reminder", "reminders"]):
+            if hasattr(self, "reminders") and self.reminders:
+                tasks = self.reminders.list_pending_reminders()
+                if tasks:
+                    return f"You have {len(tasks)} pending reminders, {USER_TITLE}."
+                return f"No pending tasks found, {USER_TITLE}."
+            return f"You have no pending tasks right now, {USER_TITLE}."
+        else:
+            from src.services.news import get_conversational_chat_reply
+            return get_conversational_chat_reply(command)
 
     def get_current_time(self) -> datetime:
         """Returns current localized datetime in GMT +5:30."""
@@ -216,14 +289,18 @@ class WakeUpBot:
         set_terminal_title(f"🤖 JAD Assistant - {current_greeting}")
         self.voice.speak(get_greeting_response(self.get_current_time()))
 
-        # 4. Assistant Interaction Loop
+        # 4. Assistant Interaction Loop (waits 10-15s for user command)
         while True:
             command = self.voice.listen(
-                f"What would you like me to do, {USER_TITLE}? (e.g. 'latest news' or 'that is all')"
+                f"What would you like me to do, {USER_TITLE}? (Waiting 15s for command, or 'that is all')",
+                timeout=15
             )
             cleaned_cmd = command.strip().lower()
 
-            if any(keyword in cleaned_cmd for keyword in ["news", "headline", "headlines", "latest"]):
+            if cleaned_cmd == "":
+                self.voice.speak(f"No command received. Going to standby now, {USER_TITLE}.")
+                break
+            elif any(keyword in cleaned_cmd for keyword in ["news", "headline", "headlines", "latest"]):
                 show_desktop_notification(f"📰 {current_greeting} News Briefing", "Fetching and reading today's top English headlines.")
                 self.voice.speak(f"Fetching the latest English news for you, {USER_TITLE}...")
                 speech_text = get_morning_news_speech()
@@ -238,8 +315,6 @@ class WakeUpBot:
             elif any(keyword in cleaned_cmd for keyword in ["no", "that's all", "that is all", "stop", "exit", "thank you", "thanks", "bye"]):
                 self.voice.speak(f"Have an awesome and productive {tod} ahead, {USER_TITLE}!")
                 break
-            elif cleaned_cmd == "":
-                continue
             else:
                 self.voice.speak(
                     f"I heard: '{command}'. You can ask me to 'read the latest news', or say 'that is all' to finish."

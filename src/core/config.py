@@ -110,8 +110,13 @@ GREETING_TRIGGERS = [
     "hello", "hi", "hey"
 ]
 GREETING_RESPONSE = f"Good morning {USER_TITLE}, how can I help you?"
-WAKE_WORDS = ["hello jad", "hey jad", "hi jad", "jad", "activate jad"]
-WAKE_RESPONSE = f"How may I help you {USER_TITLE}?"
+WAKE_WORDS = [
+    "hello jad", "hey jad", "hi jad", "jad", "activate jad",
+    "are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "awake"
+]
+WAKE_RESPONSE = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+STANDBY_TIMEOUT_SECONDS = 15
+STANDBY_MESSAGE = f"No command received. Going to standby now, {USER_TITLE}."
 
 # Gemini API Configuration for Real-Time Grounded News Search
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -124,8 +129,16 @@ NEWS_FEEDS = [
     "https://feeds.bbci.co.uk/news/world/rss.xml"
 ]
 
+# Advanced Integrations
+CRW_API_KEY = os.environ.get("CRW_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_ALLOWED_USERS = os.environ.get("TELEGRAM_ALLOWED_USERS", "").split(",") if os.environ.get("TELEGRAM_ALLOWED_USERS") else []
+
 # Audio / Alarm settings
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+DATABASE_PATH = os.path.join(BASE_DIR, "data", "jad.db")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+EVENING_ROUTINE_HOUR = 21
 ALARM_FILE = os.path.join(ASSETS_DIR, "alarm_sound.wav")
 # Fallback to root alarm_sound.wav if assets not found
 if not os.path.exists(ALARM_FILE) and os.path.exists(os.path.join(BASE_DIR, "alarm_sound.wav")):

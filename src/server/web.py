@@ -188,6 +188,8 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             self._handle_location(body)
         elif path == "/api/set-alarm-time":
             self._handle_set_alarm_time(body)
+        elif path == "/api/standby":
+            self._handle_standby()
         else:
             self._send_json_response({"error": "Endpoint not found"}, status=404)
 
@@ -392,14 +394,20 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
         alarm_cmd = bot.parse_alarm_time_command(user_msg) if bot else None
 
         wake_match = bot.check_wake_word(user_msg) if bot else None
-
+        is_wake = False
         if bot and bot.alarm.is_ringing:
             bot.alarm.stop_ringing()
             greeting = get_time_of_day_greeting()
             reply = f"{greeting} {USER_TITLE}! Alarm silenced. How can I help you today?"
+            is_wake = True
             BotAPIServer.agent_state = "speaking"
-        elif wake_match and (len(cleaned.split()) <= 3 or cleaned in ["hello jad", "hey jad", "hi jad", "jad"]):
-            reply = wake_match
+        elif wake_match and (len(cleaned.split()) <= 4 or cleaned in ["hello jad", "hey jad", "hi jad", "jad", "activate jad"]):
+            reply = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+            is_wake = True
+            BotAPIServer.agent_state = "listening"
+        elif any(w in cleaned for w in ["are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "are you up"]):
+            reply = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+            is_wake = True
             BotAPIServer.agent_state = "listening"
         elif alarm_cmd:
             if alarm_cmd[0] == "reset":
@@ -418,6 +426,8 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             greeting = get_time_of_day_greeting()
             tod = get_time_of_day()
             reply = f"{greeting} {USER_TITLE}! Wishing you a wonderful {tod} ahead! How can I help you today?"
+            is_wake = True
+            BotAPIServer.agent_state = "listening"
         elif any(w in cleaned for w in ["news", "headline", "headlines", "latest"]):
             reply = get_morning_news_speech()
         elif any(w in cleaned for w in ["weather", "temperature", "forecast", "climate", "rain", "umbrella", "how is the weather", "what is the weather"]):
@@ -453,10 +463,33 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             def _async_speak():
                 BotAPIServer.agent_state = "speaking"
                 bot.voice.speak(reply)
-                BotAPIServer.agent_state = "idle"
+                if is_wake:
+                    BotAPIServer.agent_state = "listening"
+                else:
+                    BotAPIServer.agent_state = "idle"
             threading.Thread(target=_async_speak, daemon=True).start()
 
-        self._send_json_response({"reply": reply, "agent_state": "speaking"})
+        self._send_json_response({
+            "reply": reply,
+            "agent_state": "listening" if is_wake else "speaking",
+            "is_wake": is_wake,
+            "await_command_seconds": 15 if is_wake else 0
+        })
+
+    def _handle_standby(self):
+        bot = BotAPIServer.bot_instance
+        standby_msg = f"No command received. Going to standby now, {USER_TITLE}."
+        BotAPIServer.last_spoken_message = standby_msg
+        BotAPIServer.transcript.append({"sender": "bot", "text": standby_msg})
+        BotAPIServer.agent_state = "idle"
+        if bot:
+            import threading
+            def _async_speak():
+                BotAPIServer.agent_state = "speaking"
+                bot.voice.speak(standby_msg)
+                BotAPIServer.agent_state = "idle"
+            threading.Thread(target=_async_speak, daemon=True).start()
+        self._send_json_response({"status": "standby", "message": standby_msg, "agent_state": "idle"})
 
     def _handle_speak(self, body: dict):
         bot = BotAPIServer.bot_instance

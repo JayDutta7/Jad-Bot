@@ -1092,6 +1092,22 @@ body[data-theme="night"] {
   box-shadow: 0 0 28px rgba(79, 172, 254, 0.35);
 }
 
+.agent-state-badge.awaiting-command {
+  border-color: var(--accent-emerald) !important;
+  color: var(--accent-emerald) !important;
+  box-shadow: 0 0 32px rgba(0, 245, 160, 0.6) !important;
+  animation: pulseAwaitingCommand 1.2s infinite alternate ease-in-out;
+}
+.agent-state-badge.awaiting-command .state-pulse-icon {
+  background: var(--accent-emerald) !important;
+  box-shadow: 0 0 16px var(--accent-emerald) !important;
+}
+
+@keyframes pulseAwaitingCommand {
+  0% { transform: scale(1); box-shadow: 0 0 20px rgba(0, 245, 160, 0.3); }
+  100% { transform: scale(1.04); box-shadow: 0 0 38px rgba(0, 245, 160, 0.7); }
+}
+
 /* Countdown Card */
 .countdown-card {
   text-align: center;

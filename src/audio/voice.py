@@ -120,10 +120,11 @@ class VoiceEngine:
             except Exception as e:
                 print(f"[TTS Error in espeak]: {e}")
 
-    def listen(self, prompt: str = "Listening...") -> str:
+    def listen(self, prompt: str = "Listening...", timeout: int = 15) -> str:
         """
-        Listens to user voice input via microphone or Termux STT.
+        Listens to user voice input via microphone or Termux STT with a timeout (default: 15s).
         Falls back seamlessly to keyboard input on desktop if microphone is not available.
+        Returns empty string '' if no user response within timeout.
         """
         print(f"[Voice] {prompt}")
 
@@ -134,7 +135,7 @@ class VoiceEngine:
                     ["termux-speech-to-text"],
                     capture_output=True,
                     text=True,
-                    timeout=15
+                    timeout=timeout
                 )
                 text = result.stdout.strip().lower()
                 if text:
@@ -148,36 +149,63 @@ class VoiceEngine:
             try:
                 with self.microphone as source:
                     self.recognizer.adjust_for_ambient_noise(source, duration=0.8)
-                    audio = self.recognizer.listen(source, timeout=8, phrase_time_limit=10)
+                    audio = self.recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
                 text = self.recognizer.recognize_google(audio).strip().lower()
                 print(f"[User Said (Mic)]: {text}")
                 return text
             except Exception:
-                pass
+                return ""
 
-        # 3. Interactive keyboard input fallback
+        # 3. Interactive keyboard input fallback with timeout
         try:
-            text = input("[You] > ").strip().lower()
-            return text
+            import select
+            if sys.stdin.isatty():
+                print(f"[User] (Waiting {timeout}s for command) > ", end="", flush=True)
+                rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+                if rlist:
+                    return sys.stdin.readline().strip().lower()
+                else:
+                    print(f"\n[Voice] Timed out waiting {timeout}s for user response.")
+                    return ""
+            else:
+                text = input("[You] > ").strip().lower()
+                return text
         except (EOFError, KeyboardInterrupt):
             return "exit"
+        except Exception:
+            return ""
 
     def is_wake_word(self, text: str) -> bool:
         """
-        Detects if user spoken input contains a wake word (e.g. 'hello jad', 'hey jad', 'jad').
-        Uses exact phrase and word boundary matching to avoid false positives (e.g. 'jaded').
+        Detects if user spoken input contains a wake word or awake inquiry.
         """
         if not text:
             return False
         cleaned = text.strip().lower()
         # Multi-word wake phrases
-        for phrase in ["hello jad", "hey jad", "hi jad", "activate jad", "hello chad", "hey chad"]:
+        wake_phrases = [
+            "hello jad", "hey jad", "hi jad", "activate jad", "hello chad", "hey chad",
+            "are you awake", "you awake", "wake up", "wake up jad", "jad are you awake",
+            "awake"
+        ]
+        for phrase in wake_phrases:
             if phrase in cleaned:
                 return True
         # Standalone word boundary match for 'jad'
         if re.search(r'\b(?:jad|chad)\b', cleaned):
             return True
         return False
+
+    def extract_wake_command(self, text: str):
+        """Extracts wake activation and any trailing command from speech text."""
+        if not text:
+            return False, ""
+        cleaned = text.strip()
+        match = re.search(r'^(?:hello\s+|hey\s+|hi\s+)?(?:jad|chad)\s*(.*)$', cleaned, re.IGNORECASE)
+        if match:
+            cmd = match.group(1).strip()
+            return True, cmd
+        return False, ""
 
 
 if __name__ == "__main__":
