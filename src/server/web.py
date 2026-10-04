@@ -198,21 +198,16 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
         active_loc = get_active_location()
         if bot:
             now = bot.get_current_time()
-            secs, target = bot.get_seconds_until_next_alarm()
             is_ringing = bot.alarm.is_ringing
             sleep_active = bot.sleep_preventer._is_active
-            h_sched, m_sched, sched_type = bot.get_alarm_time_for_date(target.date())
             is_custom = bot.custom_alarm_hour is not None
             custom_time = f"{bot.custom_alarm_hour:02d}:{bot.custom_alarm_minute:02d}" if is_custom else None
         else:
             from datetime import datetime
             from zoneinfo import ZoneInfo
             now = datetime.now(ZoneInfo(TIMEZONE))
-            secs = 0
-            target = now
             is_ringing = False
             sleep_active = False
-            sched_type = "Default Schedule"
             is_custom = False
             custom_time = None
 
@@ -229,15 +224,11 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             "alarm_minute": ALARM_MINUTE,
             "current_time_str": now.strftime("%d/%m/%Y %I:%M:%S %p"),
             "current_time_iso": now.isoformat(),
-            "next_alarm_iso": target.isoformat(),
-            "next_alarm_str": target.strftime("%d/%m/%Y %I:%M:%S %p"),
-            "seconds_remaining": max(0, int(secs)),
             "is_ringing": is_ringing,
             "sleep_prevention_active": sleep_active,
             "agent_state": BotAPIServer.agent_state,
             "last_spoken": BotAPIServer.last_spoken_message,
             "transcript": BotAPIServer.transcript[-20:],
-            "schedule_type": sched_type,
             "is_custom_alarm": is_custom,
             "custom_alarm_time": custom_time,
             "location": active_loc,
@@ -363,7 +354,6 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
                 self._send_json_response({"error": f"Invalid time: {e}"}, status=400)
                 return
 
-        secs, target = bot.get_seconds_until_next_alarm()
         BotAPIServer.last_spoken_message = msg
         BotAPIServer.transcript.append({"sender": "bot", "text": msg})
 
@@ -376,10 +366,7 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
 
         self._send_json_response({
             "status": "ok",
-            "message": msg,
-            "next_alarm_str": target.strftime("%d/%m/%Y %I:%M:%S %p"),
-            "next_alarm_iso": target.isoformat(),
-            "seconds_remaining": max(0, int(secs))
+            "message": msg
         })
 
     def _handle_chat(self, body: dict):
@@ -402,11 +389,11 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             is_wake = True
             BotAPIServer.agent_state = "speaking"
         elif wake_match and (len(cleaned.split()) <= 4 or cleaned in ["hello jad", "hey jad", "hi jad", "jad", "activate jad"]):
-            reply = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+            reply = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
             is_wake = True
             BotAPIServer.agent_state = "listening"
         elif any(w in cleaned for w in ["are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "are you up"]):
-            reply = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+            reply = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
             is_wake = True
             BotAPIServer.agent_state = "listening"
         elif alarm_cmd:
@@ -423,9 +410,8 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             "good evening", "evening",
             "hello", "hi", "hey"
         ]):
-            greeting = get_time_of_day_greeting()
             tod = get_time_of_day()
-            reply = f"{greeting} {USER_TITLE}! Wishing you a wonderful {tod} ahead! How can I help you today?"
+            reply = f"Hey {USER_TITLE}! Wishing you a great {tod}. How can I assist?"
             is_wake = True
             BotAPIServer.agent_state = "listening"
         elif any(w in cleaned for w in ["news", "headline", "headlines", "latest"]):
@@ -448,10 +434,8 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             else:
                 reply = get_conversational_chat_reply(user_msg)
         elif any(w in cleaned for w in ["that's all", "that is all", "stop", "exit", "bye", "thanks", "thank you"]):
-            secs, target = bot.get_seconds_until_next_alarm() if bot else (0, None)
-            time_txt = target.strftime("%I:%M %p") if target else "6:30 AM"
             tod = get_time_of_day()
-            reply = f"Have an outstanding {tod} ahead, {USER_TITLE}! I will stand by for your next routine at {time_txt}."
+            reply = f"Have an outstanding {tod} ahead, {USER_TITLE}! I will stand by whenever you need me."
         else:
             reply = get_conversational_chat_reply(user_msg)
 

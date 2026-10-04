@@ -78,7 +78,7 @@ body[data-theme="night"] {
   --news-item-bg: rgba(14, 20, 42, 0.6);
   --footer-text: #64748b;
   --scrollbar-thumb: rgba(255,255,255,0.15);
-  --countdown-text-shadow: 0 0 20px rgba(0, 242, 254, 0.4);
+
 
   /* Theme Toggle Icon */
   --theme-icon: "🌙";
@@ -157,7 +157,7 @@ body[data-theme="day"] {
   --news-item-bg: rgba(255, 255, 255, 0.85);
   --footer-text: #64748b;
   --scrollbar-thumb: rgba(0,0,0,0.14);
-  --countdown-text-shadow: 0 0 15px rgba(59, 130, 246, 0.25);
+
 
   /* Theme Toggle Icon */
   --theme-icon: "☀️";
@@ -1108,92 +1108,8 @@ body[data-theme="night"] {
   100% { transform: scale(1.04); box-shadow: 0 0 38px rgba(0, 245, 160, 0.7); }
 }
 
-/* Countdown Card */
-.countdown-card {
-  text-align: center;
-  padding: 1.35rem 2.5rem;
-  background: var(--gradient-card);
-  backdrop-filter: blur(22px);
-  border: 1px solid var(--border-subtle);
-  border-radius: 22px;
-  box-shadow: var(--shadow-card);
-  margin-bottom: 1.5rem;
-  position: relative;
-  overflow: hidden;
-}
 
-/* Animated gradient border at top */
-.countdown-card::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: var(--gradient-primary);
-  background-size: 200% 100%;
-  animation: gradientSlide 3s ease-in-out infinite;
-}
 
-@keyframes gradientSlide {
-  0%, 100% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-}
-
-.countdown-header {
-  font-size: 0.75rem;
-  font-family: var(--font-mono);
-  color: var(--text-muted);
-  letter-spacing: 0.12em;
-  margin-bottom: 0.5rem;
-  font-weight: 600;
-}
-
-.countdown-timer {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 1rem;
-}
-
-.time-block {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.time-num {
-  font-family: var(--font-mono);
-  font-size: 2.5rem;
-  font-weight: 800;
-  color: var(--text-primary);
-  text-shadow: var(--countdown-text-shadow);
-  line-height: 1;
-}
-
-.time-label {
-  font-size: 0.65rem;
-  color: var(--text-faint);
-  letter-spacing: 0.1em;
-  font-weight: 700;
-  margin-top: 4px;
-}
-
-.time-sep {
-  font-family: var(--font-mono);
-  font-size: 2rem;
-  font-weight: 700;
-  color: var(--accent-primary);
-  opacity: 0.7;
-  animation: blink 1s infinite;
-}
-
-.countdown-target {
-  margin-top: 0.75rem;
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-}
 
 /* ==============================================================================
    ACTION DOCK
@@ -1781,7 +1697,7 @@ kbd {
   .header-center { justify-content: center; flex-wrap: wrap; }
   .header-controls { justify-content: center; flex-wrap: wrap; }
   .bottom-grid { grid-template-columns: 1fr; }
-  .countdown-timer .time-num { font-size: 2rem; }
+
   .action-dock { padding: 0.65rem 1rem; }
   .app-footer { flex-direction: column; gap: 0.5rem; text-align: center; }
 }

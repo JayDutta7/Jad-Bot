@@ -92,12 +92,13 @@ def get_time_of_day_greeting(dt: Optional[datetime] = None) -> str:
 
 def get_greeting_response(dt: Optional[datetime] = None) -> str:
     """Dynamic greeting reply based on current local time."""
-    return f"{get_time_of_day_greeting(dt)} {USER_TITLE}, how can I help you?"
+    tod = get_time_of_day(dt)
+    return f"Hey {USER_TITLE}! Wishing you a great {tod}. How can I assist?"
 
 
 def get_welcome_greeting(dt: Optional[datetime] = None) -> str:
     """Dynamic opening welcome greeting based on current local time."""
-    return f"{get_time_of_day_greeting(dt)} {USER_TITLE}, how may I help you?"
+    return f"Hello, {USER_TITLE}"
 
 
 GREETING_TRIGGER = "good morning"
@@ -109,12 +110,12 @@ GREETING_TRIGGERS = [
     "good night", "night",
     "hello", "hi", "hey"
 ]
-GREETING_RESPONSE = f"Good morning {USER_TITLE}, how can I help you?"
+GREETING_RESPONSE = f"Hey {USER_TITLE}! Wishing you a great day. How can I assist?"
 WAKE_WORDS = [
     "hello jad", "hey jad", "hi jad", "jad", "activate jad",
     "are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "awake"
 ]
-WAKE_RESPONSE = f"Yes {USER_TITLE}, I am awake. How may I help you?"
+WAKE_RESPONSE = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
 STANDBY_TIMEOUT_SECONDS = 15
 STANDBY_MESSAGE = f"No command received. Going to standby now, {USER_TITLE}."
 

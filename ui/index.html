@@ -129,30 +129,8 @@
         <div class="state-badge-container">
           <div class="agent-state-badge state-idle" id="agentStateBadge">
             <span class="state-pulse-icon"></span>
-            <span class="state-label" id="agentStateLabel">STANDBY • MONITORING DAILY 6:00 AM IST</span>
+            <span class="state-label" id="agentStateLabel">STANDBY • READY TO ASSIST BOSS</span>
           </div>
-        </div>
-
-        <!-- Alarm Countdown Display -->
-        <div class="countdown-card" id="countdownCard">
-          <div class="countdown-header" id="countdownHeader">NEXT WAKE-UP ALARM IN</div>
-          <div class="countdown-timer">
-            <div class="time-block">
-              <span class="time-num" id="cdHours">--</span>
-              <span class="time-label">HOURS</span>
-            </div>
-            <span class="time-sep">:</span>
-            <div class="time-block">
-              <span class="time-num" id="cdMinutes">--</span>
-              <span class="time-label">MINUTES</span>
-            </div>
-            <span class="time-sep">:</span>
-            <div class="time-block">
-              <span class="time-num" id="cdSeconds">--</span>
-              <span class="time-label">SECONDS</span>
-            </div>
-          </div>
-          <div class="countdown-target" id="targetAlarmTime">Target: Scheduled for 06:30:00 AM IST (Sun: 7:00 AM)</div>
         </div>
 
         <!-- Quick Action Dock -->
@@ -161,10 +139,7 @@
             <span class="btn-icon">⚡</span>
             <span class="btn-label">Simulate Wake Up</span>
           </button>
-          <button class="action-btn btn-secondary" id="btnChangeAlarm" title="Change alarm time or reset to default schedule">
-            <span class="btn-icon">⏰</span>
-            <span class="btn-label">Set Alarm Time</span>
-          </button>
+
           <button class="action-btn btn-secondary" id="btnWeather" title="Report today's live weather forecast">
             <span class="btn-icon">⛅</span>
             <span class="btn-label">Today's Weather</span>
@@ -209,7 +184,7 @@
               <div class="bubble-content">
                 <div class="bubble-author">J.A.D. AI Assistant</div>
                 <div class="bubble-text" id="initialBotGreeting">
-                  Good day Boss, how may I help you?
+                  Hello, Boss
                 </div>
               </div>
             </div>

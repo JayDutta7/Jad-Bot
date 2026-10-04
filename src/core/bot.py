@@ -339,11 +339,6 @@ class WakeUpBot:
         try:
             while True:
                 seconds_remaining, next_target = self.get_seconds_until_next_alarm()
-                hours = int(seconds_remaining // 3600)
-                minutes = int((seconds_remaining % 3600) // 60)
-                seconds = int(seconds_remaining % 60)
-
-                print(f"[Schedule] Next alarm in {hours}h {minutes}m {seconds}s (at {next_target.strftime('%d/%m/%Y %I:%M:%S %p')})")
 
                 if seconds_remaining > 5:
                     time.sleep(min(seconds_remaining - 1, 60))

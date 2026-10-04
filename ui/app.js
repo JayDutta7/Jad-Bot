@@ -85,7 +85,7 @@ const STATE = {
   sleepLockActive: true,
   platform: 'Desktop',
   userTitle: 'Boss',
-  targetAlarmIso: null,
+
   browserAudioActive: false,
   isListeningMic: false,
   serverGreeting: null,
@@ -129,10 +129,7 @@ const DOM = {
   orbCore: document.getElementById('orbCore'),
   agentStateBadge: document.getElementById('agentStateBadge'),
   agentStateLabel: document.getElementById('agentStateLabel'),
-  cdHours: document.getElementById('cdHours'),
-  cdMinutes: document.getElementById('cdMinutes'),
-  cdSeconds: document.getElementById('cdSeconds'),
-  targetAlarmTime: document.getElementById('targetAlarmTime'),
+
   btnSimulateRoutine: document.getElementById('btnSimulateRoutine'),
   btnTestAlarm: document.getElementById('btnTestAlarm'),
   btnStopAlarm: document.getElementById('btnStopAlarm'),
@@ -160,8 +157,7 @@ const DOM = {
   locationForm: document.getElementById('locationForm'),
   locationInput: document.getElementById('locationInput'),
   btnCloseBanner: document.getElementById('btnCloseBanner'),
-  countdownHeader: document.getElementById('countdownHeader'),
-  btnChangeAlarm: document.getElementById('btnChangeAlarm'),
+
   wakeWordBtn: document.getElementById('wakeWordBtn'),
   wakeWordText: document.getElementById('wakeWordText'),
   themeToggleBtn: document.getElementById('themeToggleBtn'),
@@ -413,8 +409,7 @@ function setAgentState(newState) {
   DOM.agentStateBadge.className = 'agent-state-badge state-' + newState;
 
   if (newState === 'ringing') {
-    const greeting = getActiveGreeting();
-    DOM.agentStateLabel.textContent = `🚨 ALARM ACTIVE • WAKE UP BOSS! (Say "${greeting}")`;
+    DOM.agentStateLabel.textContent = `🚨 ALARM ACTIVE • WAKE UP BOSS! (Say "${getActiveGreeting()}")`;
     DOM.btnStopAlarm.classList.remove('hidden');
     DOM.footerSpokenStatus.textContent = '*** ALARM RINGING! WAKE UP! ***';
     playBrowserAlarmTone();
@@ -469,10 +464,9 @@ function stopBrowserAlarmTone() {
 }
 
 // ==============================================================================
-// 5. CLOCK & COUNTDOWN ENGINE (GMT+5:30)
+// 5. LIVE CLOCK ENGINE (GMT+5:30)
 // ==============================================================================
-function updateLiveClockAndCountdown() {
-  // Compute current time in Asia/Kolkata (GMT+5:30) with dd/mm/yyyy date format
+function updateLiveClock() {
   const now = new Date();
   const options = {
     timeZone: 'Asia/Kolkata',
@@ -487,60 +481,13 @@ function updateLiveClockAndCountdown() {
   const parts = new Intl.DateTimeFormat('en-GB', options).formatToParts(now);
   const partMap = {};
   parts.forEach(p => partMap[p.type] = p.value);
-  const day = partMap.day;
-  const month = partMap.month;
-  const year = partMap.year;
-  const hour = partMap.hour;
-  const minute = partMap.minute;
-  const second = partMap.second;
   const dayPeriod = (partMap.dayPeriod || '').toUpperCase();
-  DOM.liveClock.textContent = `${day}/${month}/${year} ${hour}:${minute}:${second} ${dayPeriod}`.trim();
-
-  // If backend target alarm is known, compute precise diff
-  if (STATE.targetAlarmIso) {
-    const targetDate = new Date(STATE.targetAlarmIso);
-    const diffSec = Math.max(0, Math.floor((targetDate.getTime() - now.getTime()) / 1000));
-    const h = Math.floor(diffSec / 3600);
-    const m = Math.floor((diffSec % 3600) / 60);
-    const s = diffSec % 60;
-    DOM.cdHours.textContent = String(h).padStart(2, '0');
-    DOM.cdMinutes.textContent = String(m).padStart(2, '0');
-    DOM.cdSeconds.textContent = String(s).padStart(2, '0');
-    return;
-  }
-
-  // Fallback: Compute adaptive 6:30 AM (Mon-Sat) / 7:00 AM (Sun)
-  const nowUtc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const istNow = new Date(nowUtc + 5.5 * 3600000);
-
-  let targetIst = new Date(istNow);
-  const targetHour = targetIst.getDay() === 0 ? 7 : 6;
-  const targetMinute = targetIst.getDay() === 0 ? 0 : 30;
-  targetIst.setHours(targetHour, targetMinute, 0, 0);
-
-  if (targetIst <= istNow) {
-    targetIst.setDate(targetIst.getDate() + 1);
-    const nextDayHour = targetIst.getDay() === 0 ? 7 : 6;
-    const nextDayMin = targetIst.getDay() === 0 ? 0 : 30;
-    targetIst.setHours(nextDayHour, nextDayMin, 0, 0);
-  }
-
-  const diffSec = Math.max(0, Math.floor((targetIst - istNow) / 1000));
-  const h = Math.floor(diffSec / 3600);
-  const m = Math.floor((diffSec % 3600) / 60);
-  const s = diffSec % 60;
-
-  DOM.cdHours.textContent = String(h).padStart(2, '0');
-  DOM.cdMinutes.textContent = String(m).padStart(2, '0');
-  DOM.cdSeconds.textContent = String(s).padStart(2, '0');
-
-  const dayName = targetIst.getDate() === istNow.getDate() ? 'Today' : 'Tomorrow';
-  const timeLabel = targetIst.getDay() === 0 ? '07:00:00 AM' : '06:30:00 AM';
-  DOM.targetAlarmTime.textContent = `Target: ${dayName} at ${timeLabel} IST (Sun: 7:00 AM)`;
+  DOM.liveClock.textContent =
+    `${partMap.day}/${partMap.month}/${partMap.year} ${partMap.hour}:${partMap.minute}:${partMap.second} ${dayPeriod}`.trim();
 }
 
-setInterval(updateLiveClockAndCountdown, 1000);
-updateLiveClockAndCountdown();
+setInterval(updateLiveClock, 1000);
+updateLiveClock();
 
 // ==============================================================================
 // 6. BACKEND REST API SYNCHRONIZATION
@@ -553,15 +500,8 @@ async function fetchStatus() {
 
     if (data.platform && DOM.platformText) DOM.platformText.textContent = data.platform;
     if (data.user_title) STATE.userTitle = data.user_title;
-    if (data.next_alarm_iso) STATE.targetAlarmIso = data.next_alarm_iso;
     if (data.greeting) STATE.serverGreeting = data.greeting;
     if (data.time_of_day) STATE.serverTimeOfDay = data.time_of_day;
-
-    // Display target time & schedule description
-    if (data.next_alarm_str && DOM.targetAlarmTime) {
-      const scheduleTag = data.schedule_type || (data.is_custom_alarm ? 'Custom Alarm' : 'Default Schedule');
-      DOM.targetAlarmTime.textContent = `Target: ${data.next_alarm_str} (${scheduleTag})`;
-    }
 
     // Location badge sync
     if (data.location && DOM.locationText) {
@@ -690,53 +630,7 @@ if (DOM.btnWeather) {
   });
 }
 
-if (DOM.btnChangeAlarm) {
-  DOM.btnChangeAlarm.addEventListener('click', async () => {
-    const userInput = prompt(
-      `Set Wake-Up Alarm Time for ${STATE.userTitle}:\n\nEnter time (e.g. '7:30 AM', '8:00 AM', '6:15 AM') or type 'reset' for default schedule (6:30 AM weekdays / 7:00 AM Sundays):`,
-      "7:00 AM"
-    );
-    if (!userInput) return;
 
-    if (userInput.trim().toLowerCase() === 'reset') {
-      try {
-        const res = await fetch('/api/set-alarm-time', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reset: true }),
-        });
-        const data = await res.json();
-        appendChatMessage('user', 'Reset alarm schedule to default');
-        appendChatMessage('bot', data.message);
-        fetchStatus();
-      } catch (e) {}
-      return;
-    }
-
-    const match = userInput.match(/(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?/i);
-    if (match) {
-      let h = parseInt(match[1]);
-      const m = match[2] ? parseInt(match[2]) : 0;
-      const ampm = match[3] ? match[3].toLowerCase() : null;
-      if (ampm === 'pm' && h < 12) h += 12;
-      if (ampm === 'am' && h === 12) h = 0;
-
-      try {
-        const res = await fetch('/api/set-alarm-time', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hour: h, minute: m }),
-        });
-        const data = await res.json();
-        appendChatMessage('user', `Set alarm to ${userInput}`);
-        appendChatMessage('bot', data.message);
-        fetchStatus();
-      } catch (e) {}
-    } else {
-      alert("Invalid time format. Please enter e.g. '7:30 AM' or '08:00'.");
-    }
-  });
-}
 
 DOM.wakeLockBtn.addEventListener('click', async () => {
   try {
@@ -1097,7 +991,7 @@ function activateAgentByWakeWord(heardText = '', commandAfterWake = '') {
     setTimeout(() => { isActivatingFromWake = false; }, 2000);
   } else {
     // User said wake phrase, bot replies with default message, then waits 10-15s for command!
-    const wakeReply = `Yes ${STATE.userTitle}, I am awake. How may I help you?`;
+    const wakeReply = `J.A.D. activated. How can I assist you, ${STATE.userTitle}?`;
     appendChatMessage('bot', wakeReply);
     setAgentState('speaking');
 
