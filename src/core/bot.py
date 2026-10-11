@@ -22,6 +22,12 @@ from src.core.config import (
     get_time_of_day,
     get_time_of_day_greeting,
     get_welcome_greeting,
+    WAKE_PHRASE,
+    CLAP_COUNT,
+    CLAP_THRESHOLD,
+    CLAP_MIN_GAP,
+    CLAP_WINDOW,
+    INACTIVITY_TIMEOUT,
 )
 from src.platform_util.desktop import (
     DesktopSleepPreventer,
@@ -45,6 +51,12 @@ class WakeUpBot:
         # Custom user-defined alarm override (if None, follows 6:30 AM weekdays / 7:00 AM Sunday)
         self.custom_alarm_hour: Optional[int] = None
         self.custom_alarm_minute: Optional[int] = None
+        
+        # [WAKE-SYSTEM] State tracking
+        import threading
+        self.state = "INIT"
+        self.wake_event = threading.Event()
+        self.claps = []
         
         # Initialize new services
         self._init_services()
@@ -323,6 +335,105 @@ class WakeUpBot:
         set_terminal_title("🌅 Wake Up Bot - Standby")
         print("[Bot] Morning routine completed. Resuming daily watch.")
 
+    # [WAKE-SYSTEM] Background callback for Speech Recognition
+    def _speech_callback(self, recognizer, audio):
+        if self.state != "STANDBY": return
+        try:
+            import speech_recognition as sr
+            text = recognizer.recognize_google(audio).lower().strip()
+            # Fuzzy match (case-insensitive, ignore punctuation)
+            cleaned = re.sub(r'[^\w\s]', '', text)
+            target = re.sub(r'[^\w\s]', '', WAKE_PHRASE.lower())
+            
+            if target in cleaned:
+                print(f"\n[WakeWord] Detected phrase: '{text}'")
+                self.state = "ACTIVE"
+                self.wake_event.set()
+        except Exception:
+            pass
+
+    # [WAKE-SYSTEM] Background callback for Clap Detection
+    def _clap_callback(self, audio_chunk, sample_width):
+        if self.state != "STANDBY": return
+        try:
+            import numpy as np
+            audio_data = np.frombuffer(audio_chunk, dtype=np.int16)
+            peak = np.max(np.abs(audio_data))
+            now = time.time()
+            
+            if peak > CLAP_THRESHOLD:
+                if not self.claps or (now - self.claps[-1]) > CLAP_MIN_GAP:
+                    if self.claps and (now - self.claps[0]) > CLAP_WINDOW:
+                        self.claps = [now]
+                    else:
+                        self.claps.append(now)
+                        
+            if len(self.claps) > 0 and (now - self.claps[-1]) > 0.8: # CLAP_CONFIRM_DELAY
+                if len(self.claps) == CLAP_COUNT:
+                    print(f"\n[ClapDetector] Detected exactly {CLAP_COUNT} claps!")
+                    self.state = "ACTIVE"
+                    self.wake_event.set()
+                elif len(self.claps) > CLAP_COUNT:
+                    print(f"\n[ClapDetector] Rejected: Detected {len(self.claps)} claps (too many).")
+                self.claps = []
+        except Exception as e:
+            pass
+
+    # [WAKE-SYSTEM] Active Mode Loop
+    def _run_active_mode(self):
+        print("\n\n[State] Switching to ACTIVE mode...")
+        try:
+            from src.server.web import BotAPIServer
+            BotAPIServer.agent_state = "speaking"
+        except ImportError: pass
+        
+        self.voice.speak("Hero is awake. How can I help you?")
+        last_activity = time.time()
+        
+        try:
+            from src.server.web import BotAPIServer
+            BotAPIServer.agent_state = "listening"
+        except ImportError: pass
+        
+        while self.state == "ACTIVE":
+            time_passed = time.time() - last_activity
+            if time_passed > INACTIVITY_TIMEOUT:
+                print(f"\n[State] Inactivity timeout ({INACTIVITY_TIMEOUT}s) reached.")
+                self.voice.speak("Going to sleep now.")
+                break
+                
+            cmd = self.voice.listen("Listening for command...", timeout=int(INACTIVITY_TIMEOUT - time_passed))
+            
+            if not cmd:
+                continue
+                
+            last_activity = time.time()
+            cleaned = re.sub(r'[^\w\s]', '', cmd.lower().strip())
+            
+            if "hey hero go to sleep" in cleaned or cleaned == "go to sleep":
+                self.voice.speak("Going to sleep now.")
+                break
+                
+            print(f"[User]: {cmd}")
+            try:
+                from src.server.web import BotAPIServer
+                BotAPIServer.agent_state = "thinking"
+            except ImportError: pass
+            
+            reply = self.execute_voice_command(cmd)
+            
+            if reply:
+                try:
+                    from src.server.web import BotAPIServer
+                    BotAPIServer.agent_state = "speaking"
+                except ImportError: pass
+                self.voice.speak(reply)
+                
+            try:
+                from src.server.web import BotAPIServer
+                BotAPIServer.agent_state = "listening"
+            except ImportError: pass
+
     def run_scheduler(self, prevent_sleep: bool = True):
         """Continuously monitors time and triggers routine every day at 6:00 AM IST."""
         set_terminal_title("🌅 Wake Up Bot - Monitoring (Daily 6:00 AM IST)")
@@ -336,16 +447,46 @@ class WakeUpBot:
         if prevent_sleep:
             self.sleep_preventer.activate()
 
+        # [WAKE-SYSTEM] Start STANDBY listeners
+        print("\n[System] Entering STANDBY mode. Listening for claps or wake phrase...")
+        self.state = "STANDBY"
+        self.voice.start_standby_listening(self._speech_callback, self._clap_callback)
+        
         try:
             while True:
+                # 1. Wait for wake event OR alarm timeout
                 seconds_remaining, next_target = self.get_seconds_until_next_alarm()
-
-                if seconds_remaining > 5:
-                    time.sleep(min(seconds_remaining - 1, 60))
+                timeout = min(seconds_remaining, 1.0) # Check events every second
+                
+                event_triggered = self.wake_event.wait(timeout=max(0.1, timeout))
+                
+                if event_triggered:
+                    self.wake_event.clear()
+                    # Stop background listening to release microphone for active mode
+                    self.voice.stop_standby_listening()
+                    
+                    if self.state == "ACTIVE":
+                        self._run_active_mode()
+                    elif self.state == "ALARM":
+                        self.trigger_morning_routine()
+                        
+                    # Return to standby
+                    self.state = "STANDBY"
+                    print("\n[System] Returning to STANDBY. Listening for claps or wake phrase...")
+                    try:
+                        from src.server.web import BotAPIServer
+                        BotAPIServer.agent_state = "idle"
+                    except ImportError:
+                        pass
+                    self.claps = []
+                    self.voice.start_standby_listening(self._speech_callback, self._clap_callback)
                 else:
-                    time.sleep(max(seconds_remaining, 0))
-                    self.trigger_morning_routine()
-                    time.sleep(60)
+                    # Timeout reached, check if we need to ring alarm
+                    seconds_remaining, _ = self.get_seconds_until_next_alarm()
+                    if seconds_remaining <= 0:
+                        self.state = "ALARM"
+                        self.wake_event.set()
         finally:
+            self.voice.stop_standby_listening()
             if prevent_sleep:
                 self.sleep_preventer.deactivate()

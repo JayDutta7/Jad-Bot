@@ -119,6 +119,14 @@ WAKE_RESPONSE = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
 STANDBY_TIMEOUT_SECONDS = 15
 STANDBY_MESSAGE = f"No command received. Going to standby now, {USER_TITLE}."
 
+# [WAKE-SYSTEM]
+WAKE_PHRASE = "hey hero, wake up"
+CLAP_COUNT = 3
+CLAP_THRESHOLD = 2000
+CLAP_MIN_GAP = 0.15
+CLAP_WINDOW = 2.0
+INACTIVITY_TIMEOUT = 60
+
 # Gemini API Configuration for Real-Time Grounded News Search
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-3.6-flash"

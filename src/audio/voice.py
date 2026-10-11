@@ -14,6 +14,50 @@ except ImportError:
     WAKE_WORDS = ["hello jad", "hey jad", "hi jad", "jad", "activate jad"]
 
 
+try:
+    import speech_recognition as sr
+    _AudioSourceBase = sr.AudioSource
+except Exception:
+    sr = None
+    _AudioSourceBase = object
+
+
+# [WAKE-SYSTEM] Custom Microphone wrapper to detect claps on the same stream
+class ClapDetectingMicrophone(_AudioSourceBase):
+    """Wraps sr.Microphone to compute RMS amplitude of chunks for clap detection without opening a second stream."""
+    def __init__(self, mic_instance, on_clap_callback):
+        self.mic = mic_instance
+        self.on_clap = on_clap_callback
+        
+        # AudioSource attributes required by speech_recognition
+        self.stream = None
+        self.CHUNK = getattr(self.mic, "CHUNK", 1024)
+        self.SAMPLE_RATE = getattr(self.mic, "SAMPLE_RATE", 16000)
+        self.SAMPLE_WIDTH = getattr(self.mic, "SAMPLE_WIDTH", 2)
+        self.format = getattr(self.mic, "format", None)
+        
+    def __enter__(self):
+        self.mic.__enter__()
+        self.stream = self.mic.stream
+        if self.stream and not getattr(self.stream, "_jad_wrapped", False):
+            orig_read = self.stream.read
+            def intercepted_read(size, *args, **kwargs):
+                buf = orig_read(size, *args, **kwargs)
+                if self.on_clap and buf:
+                    try:
+                        self.on_clap(buf, self.SAMPLE_WIDTH)
+                    except Exception:
+                        pass
+                return buf
+            self.stream.read = intercepted_read
+            self.stream._jad_wrapped = True
+        return self
+        
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self.mic.__exit__(exc_type, exc_value, traceback)
+
+
+
 class VoiceEngine:
     """Voice assistant engine supporting native macOS (say), Windows (PowerShell/SAPI), pyttsx3, and Termux API."""
 
@@ -42,6 +86,11 @@ class VoiceEngine:
             self.microphone = sr.Microphone()
         except Exception:
             pass
+
+        # [WAKE-SYSTEM] State properties
+        self.bg_listener_stop_fn = None
+
+
 
     def _speak_windows_native(self, text: str):
         """
@@ -206,6 +255,35 @@ class VoiceEngine:
             cmd = match.group(1).strip()
             return True, cmd
         return False, ""
+
+    # [WAKE-SYSTEM] 
+    def start_standby_listening(self, speech_callback, clap_callback):
+        """Starts background thread listening for wake word and claps on a single stream."""
+        if not self.recognizer or not self.microphone:
+            print("[Wake-System] Microphone not available for standby.")
+            return
+
+        if self.bg_listener_stop_fn is not None:
+            return # Already listening
+
+        # Create our wrapper that passes chunks to clap_callback
+        wrapped_mic = ClapDetectingMicrophone(self.microphone, clap_callback)
+        
+        # Calibrate ambient noise first
+        try:
+            with wrapped_mic as source:
+                self.recognizer.adjust_for_ambient_noise(source, duration=2)
+        except Exception as e:
+            print(f"[Wake-System] Calibration error: {e}")
+
+        # listen_in_background spawns a daemon thread
+        self.bg_listener_stop_fn = self.recognizer.listen_in_background(wrapped_mic, speech_callback)
+
+    def stop_standby_listening(self):
+        """Stops the background standby listener."""
+        if self.bg_listener_stop_fn:
+            self.bg_listener_stop_fn(wait_for_stop=True)
+            self.bg_listener_stop_fn = None
 
 
 if __name__ == "__main__":
