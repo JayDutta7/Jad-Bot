@@ -112,20 +112,30 @@ GREETING_TRIGGERS = [
 ]
 GREETING_RESPONSE = f"Hey {USER_TITLE}! Wishing you a great day. How can I assist?"
 WAKE_WORDS = [
-    "hello jad", "hey jad", "hi jad", "jad", "activate jad",
-    "are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "awake"
+    "hello jad", "hi jad", "wakeup jad", "wake up jad", "hey jad", "jad",
+    "activate jad", "are you awake", "you awake", "wake up"
 ]
 WAKE_RESPONSE = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
 STANDBY_TIMEOUT_SECONDS = 15
 STANDBY_MESSAGE = f"No command received. Going to standby now, {USER_TITLE}."
 
-# [WAKE-SYSTEM]
-WAKE_PHRASE = "hey hero, wake up"
+# [WAKE-SYSTEM] Wake up ONLY on commands like: "Hello, Jad", "Hi, Jad", "Wakeup, Jad", "Hey, Jad", "Jad"
+WAKE_COMMANDS = [
+    "hello jad",
+    "hi jad",
+    "wakeup jad",
+    "wake up jad",
+    "hey jad",
+    "jad"
+]
+WAKE_PHRASE = "hello jad"
+CLAP_WAKE_ENABLED = False  # Wake up is strictly command-only
 CLAP_COUNT = 3
 CLAP_THRESHOLD = 2000
 CLAP_MIN_GAP = 0.15
 CLAP_WINDOW = 2.0
 INACTIVITY_TIMEOUT = 60
+
 
 # Gemini API Configuration for Real-Time Grounded News Search
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")

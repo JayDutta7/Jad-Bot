@@ -23,6 +23,8 @@ from src.core.config import (
     get_time_of_day_greeting,
     get_welcome_greeting,
     WAKE_PHRASE,
+    WAKE_COMMANDS,
+    CLAP_WAKE_ENABLED,
     CLAP_COUNT,
     CLAP_THRESHOLD,
     CLAP_MIN_GAP,
@@ -340,21 +342,42 @@ class WakeUpBot:
         if self.state != "STANDBY": return
         try:
             import speech_recognition as sr
-            text = recognizer.recognize_google(audio).lower().strip()
-            # Fuzzy match (case-insensitive, ignore punctuation)
-            cleaned = re.sub(r'[^\w\s]', '', text)
-            target = re.sub(r'[^\w\s]', '', WAKE_PHRASE.lower())
-            
-            if target in cleaned:
-                print(f"\n[WakeWord] Detected phrase: '{text}'")
+            # Try recognize_google with Indian English first, fallback to standard
+            try:
+                text = recognizer.recognize_google(audio, language="en-IN").lower().strip()
+            except Exception:
+                text = recognizer.recognize_google(audio).lower().strip()
+
+            print(f"\n[Mic Heard in Standby]: '{text}'", flush=True)
+
+            cleaned = re.sub(r'[^\w\s]', ' ', text.lower()).strip()
+            cleaned = re.sub(r'\s+', ' ', cleaned)
+
+            # Wake up on commands: "Hello, Jad", "Hi, Jad", "Wakeup, Jad", "Hey, Jad", "Jad"
+            # as well as individual wake words (hello, hi, hey, wakeup, wake up, jad)
+            wake_regex = r'\b(?:hello|hi|hey|wakeup|wake\s*up|jad|chad|jed|jet)\b'
+            is_wake = bool(re.search(wake_regex, cleaned))
+
+
+            if is_wake:
+                print(f"✨ [WakeWord Activated]: Detected command '{text}' -> Switching to ACTIVE!", flush=True)
                 self.state = "ACTIVE"
                 self.wake_event.set()
-        except Exception:
+            else:
+                print(f"[Standby] Non-wake speech ignored: '{text}' (Say 'Hello, Jad' or 'Wake up, Jad')", flush=True)
+        except sr.UnknownValueError:
+            # Low audio / ambient noise where speech was not discernible
             pass
+        except sr.RequestError as e:
+            print(f"\n[STT Service Notice]: Google Speech API unreachable ({e})", flush=True)
+        except Exception as e:
+            print(f"\n[Speech Error in Standby]: {e}", flush=True)
+
 
     # [WAKE-SYSTEM] Background callback for Clap Detection
     def _clap_callback(self, audio_chunk, sample_width):
-        if self.state != "STANDBY": return
+        if not CLAP_WAKE_ENABLED or self.state != "STANDBY":
+            return
         try:
             import numpy as np
             audio_data = np.frombuffer(audio_chunk, dtype=np.int16)
@@ -387,7 +410,7 @@ class WakeUpBot:
             BotAPIServer.agent_state = "speaking"
         except ImportError: pass
         
-        self.voice.speak("Hero is awake. How can I help you?")
+        self.voice.speak(f"Hello {USER_TITLE}, JAD is awake. How can I help you?")
         last_activity = time.time()
         
         try:
@@ -399,7 +422,7 @@ class WakeUpBot:
             time_passed = time.time() - last_activity
             if time_passed > INACTIVITY_TIMEOUT:
                 print(f"\n[State] Inactivity timeout ({INACTIVITY_TIMEOUT}s) reached.")
-                self.voice.speak("Going to sleep now.")
+                self.voice.speak(f"Going to standby now, {USER_TITLE}.")
                 break
                 
             cmd = self.voice.listen("Listening for command...", timeout=int(INACTIVITY_TIMEOUT - time_passed))
@@ -410,8 +433,8 @@ class WakeUpBot:
             last_activity = time.time()
             cleaned = re.sub(r'[^\w\s]', '', cmd.lower().strip())
             
-            if "hey hero go to sleep" in cleaned or cleaned == "go to sleep":
-                self.voice.speak("Going to sleep now.")
+            if any(phrase in cleaned for phrase in ["go to sleep", "sleep jad", "jad go to sleep", "sleep now"]):
+                self.voice.speak(f"Going to standby now, {USER_TITLE}.")
                 break
                 
             print(f"[User]: {cmd}")
@@ -434,6 +457,7 @@ class WakeUpBot:
                 BotAPIServer.agent_state = "listening"
             except ImportError: pass
 
+
     def run_scheduler(self, prevent_sleep: bool = True):
         """Continuously monitors time and triggers routine every day at 6:00 AM IST."""
         set_terminal_title("🌅 Wake Up Bot - Monitoring (Daily 6:00 AM IST)")
@@ -448,7 +472,7 @@ class WakeUpBot:
             self.sleep_preventer.activate()
 
         # [WAKE-SYSTEM] Start STANDBY listeners
-        print("\n[System] Entering STANDBY mode. Listening for claps or wake phrase...")
+        print("\n[System] Entering STANDBY mode. Listening ONLY for wake commands: 'Hello, Jad', 'Hi, Jad', 'Wakeup, Jad', 'Hey, Jad', 'Jad'...")
         self.state = "STANDBY"
         self.voice.start_standby_listening(self._speech_callback, self._clap_callback)
         
@@ -472,7 +496,8 @@ class WakeUpBot:
                         
                     # Return to standby
                     self.state = "STANDBY"
-                    print("\n[System] Returning to STANDBY. Listening for claps or wake phrase...")
+                    print("\n[System] Returning to STANDBY. Listening ONLY for wake commands: 'Hello, Jad', 'Hi, Jad', 'Wakeup, Jad', 'Hey, Jad', 'Jad'...")
+
                     try:
                         from src.server.web import BotAPIServer
                         BotAPIServer.agent_state = "idle"

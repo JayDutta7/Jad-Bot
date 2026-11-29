@@ -188,10 +188,13 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             self._handle_location(body)
         elif path == "/api/set-alarm-time":
             self._handle_set_alarm_time(body)
-        elif path == "/api/standby":
-            self._handle_standby()
+        elif path == "/api/wake":
+            self._handle_wake()
+        elif path == "/api/sleep" or path == "/api/standby":
+            self._handle_sleep()
         else:
             self._send_json_response({"error": "Endpoint not found"}, status=404)
+
 
     def _handle_status(self):
         bot = BotAPIServer.bot_instance
@@ -388,14 +391,14 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             reply = f"{greeting} {USER_TITLE}! Alarm silenced. How can I help you today?"
             is_wake = True
             BotAPIServer.agent_state = "speaking"
-        elif wake_match and (len(cleaned.split()) <= 4 or cleaned in ["hello jad", "hey jad", "hi jad", "jad", "activate jad"]):
+        elif wake_match or any(w in cleaned for w in ["hello jad", "hi jad", "wakeup jad", "wake up jad", "hey jad", "jad", "are you awake", "you awake", "wake up"]):
             reply = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
             is_wake = True
+            if bot:
+                bot.state = "ACTIVE"
+                bot.wake_event.set()
             BotAPIServer.agent_state = "listening"
-        elif any(w in cleaned for w in ["are you awake", "you awake", "wake up", "wake up jad", "jad are you awake", "are you up"]):
-            reply = f"J.A.D. activated. How can I assist you, {USER_TITLE}?"
-            is_wake = True
-            BotAPIServer.agent_state = "listening"
+
         elif alarm_cmd:
             if alarm_cmd[0] == "reset":
                 reply = bot.reset_custom_alarm_time()
@@ -500,6 +503,26 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
             self._send_json_response({"sleep_prevention_active": state})
         else:
             self._send_json_response({"error": "Bot instance not initialized"}, status=500)
+
+    def _handle_wake(self):
+        bot = BotAPIServer.bot_instance
+        if bot:
+            bot.state = "ACTIVE"
+            bot.wake_event.set()
+            BotAPIServer.agent_state = "listening"
+            self._send_json_response({"status": "Bot woke up", "state": "ACTIVE"})
+        else:
+            self._send_json_response({"error": "Bot instance not initialized"}, status=500)
+
+    def _handle_sleep(self):
+        bot = BotAPIServer.bot_instance
+        if bot:
+            bot.state = "STANDBY"
+            BotAPIServer.agent_state = "idle"
+            self._send_json_response({"status": "Bot entered standby", "state": "STANDBY"})
+        else:
+            self._send_json_response({"error": "Bot instance not initialized"}, status=500)
+
 
 
 def start_web_server(bot=None, port: int = 8000, open_browser: bool = True):

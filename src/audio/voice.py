@@ -266,18 +266,35 @@ class VoiceEngine:
         if self.bg_listener_stop_fn is not None:
             return # Already listening
 
-        # Create our wrapper that passes chunks to clap_callback
-        wrapped_mic = ClapDetectingMicrophone(self.microphone, clap_callback)
+        # Choose mic source (direct microphone if clap callback is None, wrapped otherwise)
+        mic_source = ClapDetectingMicrophone(self.microphone, clap_callback) if clap_callback else self.microphone
         
-        # Calibrate ambient noise first
+        # Calibrate ambient noise
         try:
-            with wrapped_mic as source:
-                self.recognizer.adjust_for_ambient_noise(source, duration=2)
+            with self.microphone as source:
+                self.recognizer.adjust_for_ambient_noise(source, duration=1)
         except Exception as e:
             print(f"[Wake-System] Calibration error: {e}")
 
-        # listen_in_background spawns a daemon thread
-        self.bg_listener_stop_fn = self.recognizer.listen_in_background(wrapped_mic, speech_callback)
+        # Clamp energy threshold so normal speaking voice reliably triggers
+        if self.recognizer.energy_threshold > 600:
+            self.recognizer.energy_threshold = 300
+        elif self.recognizer.energy_threshold < 100:
+            self.recognizer.energy_threshold = 200
+
+        self.recognizer.dynamic_energy_threshold = True
+        self.recognizer.pause_threshold = 0.5
+        self.recognizer.non_speaking_duration = 0.3
+
+        print(f"[Wake-System] Mic listening active (energy threshold: {int(self.recognizer.energy_threshold)}).", flush=True)
+
+        # listen_in_background spawns a daemon thread with phrase_time_limit
+        self.bg_listener_stop_fn = self.recognizer.listen_in_background(
+            mic_source,
+            speech_callback,
+            phrase_time_limit=5
+        )
+
 
     def stop_standby_listening(self):
         """Stops the background standby listener."""
