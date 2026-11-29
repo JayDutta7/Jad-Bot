@@ -1,16 +1,13 @@
 # Environment & secrets
 .env
 *.env.local
+credentials.json
+token.json
 
-# Test files and folders
-tests/
-test_*.py
-*_test.py
-test_desktop.py
+# Test cache & coverage artifacts (Keep tests/ tracked in git!)
 .pytest_cache/
 .coverage
 htmlcov/
-
 
 # Python cache
 __pycache__/
@@ -21,8 +18,6 @@ __pycache__/
 # OS files
 .DS_Store
 Thumbs.db
-credentials.json
-token.json
 
 # Flutter / Dart
 .dart_tool/
@@ -37,4 +32,3 @@ build/
 *.db
 *.db-shm
 *.db-wal
-

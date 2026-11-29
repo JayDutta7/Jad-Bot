@@ -1,13 +1,15 @@
 """Agent Callable Tools for Jad-Bot: Task management, Calendar, Notes, and Reflections.
 
-These tools are exposed to the Gemini Agent (`gemini-2.5-flash`) via function calling schemas
+These tools are exposed to the Gemini Agent via function calling schemas
 and can also be invoked directly by CLI commands, web handlers, and scheduled routines.
 """
-import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
+from src.core.config import TIMEZONE
 from src.data.database import get_db
 
 logger = logging.getLogger("JadBot.Tools")
@@ -24,17 +26,18 @@ def add_task(title: str, priority: str = "medium", due_date: str = "today") -> s
     Returns:
         str: A formatted confirmation message with the created task details.
     """
-    if not title or not title.strip():
+    if not isinstance(title, str) or not title.strip():
         return "Error: Task title cannot be empty."
 
-    priority_clean = priority.strip().lower() if priority else "medium"
+    clean_title = title.strip()[:300]
+    priority_clean = priority.strip().lower() if isinstance(priority, str) and priority else "medium"
     if priority_clean not in ("high", "medium", "low"):
         priority_clean = "medium"
 
-    due_clean = due_date.strip().lower() if due_date else "today"
+    due_clean = due_date.strip().lower() if isinstance(due_date, str) and due_date else "today"
 
     db = get_db()
-    task = db.add_task(title=title.strip(), priority=priority_clean, due_date=due_clean)
+    task = db.add_task(title=clean_title, priority=priority_clean, due_date=due_clean)
 
     return (
         f"✅ Task #{task['id']} added successfully: '{task['title']}' "
@@ -52,7 +55,9 @@ def list_tasks(status: str = "pending") -> str:
         str: A clean, formatted list of matching tasks, including IDs, titles, priorities, and due dates.
     """
     db = get_db()
-    clean_status = status.strip().lower() if status else "pending"
+    clean_status = status.strip().lower() if isinstance(status, str) and status else "pending"
+    if clean_status not in ("pending", "completed", "all"):
+        clean_status = "pending"
     tasks = db.list_tasks(status=clean_status)
 
     if not tasks:
@@ -82,6 +87,8 @@ def complete_task(task_id: int) -> str:
         str: Status message indicating whether the task was marked completed.
     """
     db = get_db()
+    if isinstance(task_id, bool):
+        return f"Error: Invalid task ID '{task_id}'."
     try:
         t_id = int(task_id)
     except (ValueError, TypeError):
@@ -105,24 +112,22 @@ def get_calendar_events(day: str = "today") -> str:
     Returns:
         str: A formatted schedule list of all events and meetings for that day.
     """
-    clean_day = day.strip().lower() if day else "today"
+    clean_day = day.strip().lower() if isinstance(day, str) and day else "today"
 
-    # Attempt Google Calendar sync fallback
     google_events = _try_fetch_google_calendar_events(clean_day)
     if google_events is not None:
         return google_events
 
-    # Local SQLite Calendar fallback
     db = get_db()
     events = db.get_calendar_events(day=clean_day)
 
     day_label = clean_day.capitalize() if clean_day in ("today", "tomorrow") else clean_day
     if not events:
-        return f"📅 No calendar events or meetings scheduled for {day_label}."
+        return f"📅 No Calendar events or meetings scheduled for {day_label}."
 
     lines = [f"📅 Scheduled Calendar Events for {day_label} ({len(events)} events):"]
     for idx, e in enumerate(events, 1):
-        time_slot = f"{e.get('start_time', 'All Day')}"
+        time_slot = f"{e.get('start_time') or 'All Day'}"
         if e.get("end_time"):
             time_slot += f" - {e['end_time']}"
         desc = f" ({e['description']})" if e.get("description") else ""
@@ -140,46 +145,70 @@ def log_note_or_reflection(content: str) -> str:
     Returns:
         str: Confirmation message that the reflection or note was successfully recorded.
     """
-    if not content or not content.strip():
+    if not isinstance(content, str) or not content.strip():
         return "Error: Note or reflection content cannot be empty."
 
     db = get_db()
-    result = db.log_note_or_reflection(content=content.strip(), category="reflection")
+    result = db.log_note_or_reflection(content=content.strip()[:2000], category="reflection")
     return f"📝 Reflection logged at {result['created_at'][:16].replace('T', ' ')}: '{result['content']}'"
 
 
 def _try_fetch_google_calendar_events(day: str) -> Optional[str]:
-    """Graceful Google Calendar API lookup with fallback.
-
-    If credentials (CREDENTIALS_PATH or GOOGLE_CALENDAR_CREDENTIALS) are not present,
-    logs a warning once and returns None so the local database is used seamlessly.
-    """
+    """Graceful Google Calendar API lookup with fallback to local SQLite DB."""
     cred_file = os.environ.get("GOOGLE_CALENDAR_CREDENTIALS", "credentials.json")
-    if not os.path.exists(cred_file):
-        logger.debug(
-            "[Google Calendar] Credentials file '%s' not found. Using local database fallback.",
-            cred_file
-        )
+    token_path = os.environ.get("GOOGLE_CALENDAR_TOKEN", "token.json")
+    if not (os.path.exists(cred_file) and os.path.exists(token_path)):
+        logger.debug("[Google Calendar] Credentials or token not found. Using local database fallback.")
         return None
 
     try:
-        # If google-api-python-client is available and authenticated
-        from googleapiclient.discovery import build
-        from google.oauth2.credentials import Credentials
+        from googleapiclient.discovery import build  # type: ignore
+        from google.oauth2.credentials import Credentials  # type: ignore
 
-        # Here we would load token.json or service account credentials
-        token_path = os.environ.get("GOOGLE_CALENDAR_TOKEN", "token.json")
-        if os.path.exists(token_path):
-            creds = Credentials.from_authorized_user_file(token_path, ["https://www.googleapis.com/auth/calendar.readonly"])
-            service = build("calendar", "v3", credentials=creds)
-            # Query calendar events...
-            logger.info("[Google Calendar] Successfully connected to Google Calendar API.")
-            # If successfully fetched, format and return. Otherwise fall back.
+        creds = Credentials.from_authorized_user_file(
+            token_path, ["https://www.googleapis.com/auth/calendar.readonly"]
+        )
+        if not creds or not creds.valid:
+            return None
+
+        tz = ZoneInfo(TIMEZONE)
+        now_dt = datetime.now(tz)
+        if day == "tomorrow":
+            target_date = (now_dt + timedelta(days=1)).date()
+        elif day in ("today", "current", ""):
+            target_date = now_dt.date()
+        else:
+            target_date = datetime.strptime(day, "%Y-%m-%d").date()
+
+        start_dt = datetime.combine(target_date, datetime.min.time(), tzinfo=tz)
+        end_dt = start_dt + timedelta(days=1)
+
+        service = build("calendar", "v3", credentials=creds)
+        events_result = (
+            service.events()
+            .list(
+                calendarId="primary",
+                timeMin=start_dt.isoformat(),
+                timeMax=end_dt.isoformat(),
+                singleEvents=True,
+                orderBy="startTime",
+            )
+            .execute()
+        )
+        items = events_result.get("items", [])
+        day_label = day.capitalize() if day in ("today", "tomorrow") else target_date.isoformat()
+        if not items:
+            return f"📅 No Calendar events or meetings scheduled for {day_label}."
+
+        lines = [f"📅 Scheduled Calendar Events for {day_label} ({len(items)} events):"]
+        for idx, ev in enumerate(items, 1):
+            start_raw = ev.get("start", {}).get("dateTime") or ev.get("start", {}).get("date") or "All Day"
+            summary = ev.get("summary", "Untitled Event")
+            lines.append(f"  {idx}. [{start_raw}] {summary}")
+        return "\n".join(lines)
     except Exception as e:
         logger.warning("[Google Calendar Fallback]: %s. Falling back to local calendar DB.", e)
         return None
-
-    return None
 
 
 # ---------------- Schema Definitions for Gemini Function Calling ----------------
@@ -193,20 +222,20 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "The description or action title of the task to be completed."
+                    "description": "The description or action title of the task to be completed.",
                 },
                 "priority": {
                     "type": "string",
                     "description": "Priority: 'high', 'medium', or 'low'. Defaults to 'medium'.",
-                    "enum": ["high", "medium", "low"]
+                    "enum": ["high", "medium", "low"],
                 },
                 "due_date": {
                     "type": "string",
-                    "description": "Target completion date: 'today', 'tomorrow', or 'YYYY-MM-DD'. Defaults to 'today'."
-                }
+                    "description": "Target completion date: 'today', 'tomorrow', or 'YYYY-MM-DD'. Defaults to 'today'.",
+                },
             },
-            "required": ["title"]
-        }
+            "required": ["title"],
+        },
     },
     {
         "name": "list_tasks",
@@ -217,11 +246,11 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "status": {
                     "type": "string",
                     "description": "The filter status: 'pending' (default), 'completed', or 'all'.",
-                    "enum": ["pending", "completed", "all"]
+                    "enum": ["pending", "completed", "all"],
                 }
             },
-            "required": []
-        }
+            "required": [],
+        },
     },
     {
         "name": "get_calendar_events",
@@ -231,11 +260,11 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "properties": {
                 "day": {
                     "type": "string",
-                    "description": "The target day to check: 'today', 'tomorrow', or 'YYYY-MM-DD'. Defaults to 'today'."
+                    "description": "The target day to check: 'today', 'tomorrow', or 'YYYY-MM-DD'. Defaults to 'today'.",
                 }
             },
-            "required": []
-        }
+            "required": [],
+        },
     },
     {
         "name": "log_note_or_reflection",
@@ -245,18 +274,26 @@ AGENT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The reflection text or note to be recorded."
+                    "description": "The reflection text or note to be recorded.",
                 }
             },
-            "required": ["content"]
-        }
-    }
+            "required": ["content"],
+        },
+    },
 ]
 
-AGENT_TOOLS = {
+AGENT_TOOLS: Dict[str, Callable[..., str]] = {
     "add_task": add_task,
     "list_tasks": list_tasks,
     "complete_task": complete_task,
     "get_calendar_events": get_calendar_events,
     "log_note_or_reflection": log_note_or_reflection,
+}
+
+AGENT_TOOL_ALLOWED_ARGS: Dict[str, set] = {
+    "add_task": {"title", "priority", "due_date"},
+    "list_tasks": {"status"},
+    "complete_task": {"task_id"},
+    "get_calendar_events": {"day"},
+    "log_note_or_reflection": {"content"},
 }

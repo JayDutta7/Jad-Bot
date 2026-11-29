@@ -1,14 +1,22 @@
-# Optional dependencies for enhanced desktop microphone input and voice synthesis.
-# NOTE: The core bot works 100% out-of-the-box using the Python standard library
-# and built-in OS tools (macOS: 'say' & 'afplay'; Windows: 'winsound' & SAPI/PowerShell)!
+# Core dependencies:
+# NOTE: J.A.D.'s core bot, web UI, SQLite storage, weather, RSS news, and OS audio
+# run out-of-the-box using the Python 3.9+ standard library and built-in OS tools.
 
-# 1. Cross-platform offline Text-to-Speech (optional, for custom voice speed/tuning):
+# Recommended validation & testing tools:
+pydantic>=2.0.0
+pytest>=7.0.0
+
+# Optional enhanced voice synthesis & speech-to-text:
 pyttsx3>=2.90
-
-# 2. Microphone Speech-to-Text (optional, if you prefer speaking to your PC instead of typing):
 SpeechRecognition>=3.10.0
 PyAudio>=0.2.13
+numpy>=1.20.0
+
+# Optional scheduling & Gemini SDK:
 apscheduler>=3.10.4
+google-genai>=1.0.0
+
+# Optional vector memory, web search, Telegram & Google Calendar integrations:
 chromadb>=0.4.22
 crw>=0.1.0
 pandas>=2.0.0
@@ -17,4 +25,3 @@ google-auth-httplib2>=0.2.0
 google-auth-oauthlib>=1.1.0
 pypdf>=3.17.0
 python-telegram-bot>=20.7
-numpy>=1.20.0

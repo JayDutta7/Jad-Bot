@@ -1,66 +1,66 @@
-import os
-import sys
+"""Legacy standalone Telegram launcher with user allowlist & sanitized errors."""
 import logging
-import asyncio
-from telegram import Update
-from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
-from src.core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS
-from src.core.bot import WakeUpBot
+import sys
+
+from src.core.config import TELEGRAM_ALLOWED_USERS, TELEGRAM_BOT_TOKEN
+from src.core.logging_config import setup_logging
 from src.services.news import get_conversational_chat_reply
 
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
+setup_logging(logging.INFO)
+logger = logging.getLogger("JadBot.TelegramStandalone")
 
-bot_instance = WakeUpBot()
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = str(update.effective_user.id)
-    if TELEGRAM_ALLOWED_USERS and user_id not in TELEGRAM_ALLOWED_USERS:
-        await update.message.reply_text("Unauthorized access.")
-        return
+def _is_user_allowed(user_id: str) -> bool:
+    if not TELEGRAM_ALLOWED_USERS:
+        return False
+    return str(user_id) in TELEGRAM_ALLOWED_USERS
 
-    user_text = update.message.text
-    # Route input message into the central bot brain or LLM
-    try:
-        # Simple routing for now - if it's a wake word or simple query
-        cleaned = user_text.lower()
-        if "weather" in cleaned:
-            from src.services.weather import get_current_weather
-            weather_data = get_current_weather()
-            reply = weather_data.get("spoken_text", "Weather not available.")
-        elif "news" in cleaned:
-            from src.services.news import get_morning_news_speech
-            reply = get_morning_news_speech()
-        else:
-            reply = get_conversational_chat_reply(user_text)
-            
-        await update.message.reply_text(reply)
-    except Exception as e:
-        logging.error(f"Error handling message: {e}")
-        await update.message.reply_text(f"I encountered an error: {str(e)}")
 
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = str(update.effective_user.id)
-    if TELEGRAM_ALLOWED_USERS and user_id not in TELEGRAM_ALLOWED_USERS:
-        await update.message.reply_text("Unauthorized access.")
-        return
-
-    # In a real implementation, we would download the voice note using get_file()
-    # and pass it to our VoiceEngine. For now, acknowledge receipt.
-    file = await context.bot.get_file(update.message.voice.file_id)
-    await update.message.reply_text("Voice message received! Audio processing is coming soon.")
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     if not TELEGRAM_BOT_TOKEN:
         print("Error: TELEGRAM_BOT_TOKEN is not set in configuration.")
         sys.exit(1)
-        
+
+    try:
+        from telegram import Update  # type: ignore
+        from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters  # type: ignore
+    except ImportError:
+        print("Error: python-telegram-bot is not installed.")
+        sys.exit(1)
+
+    async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = str(update.effective_user.id) if update.effective_user else ""
+        if not _is_user_allowed(user_id):
+            await update.message.reply_text("Unauthorized access.")
+            return
+
+        user_text = update.message.text or ""
+        try:
+            cleaned = user_text.lower()
+            if "weather" in cleaned:
+                from src.services.weather import get_current_weather
+                weather_data = get_current_weather()
+                reply = weather_data.get("spoken_text", "Weather not available.")
+            elif "news" in cleaned:
+                from src.services.news import get_morning_news_speech
+                reply = get_morning_news_speech()
+            else:
+                reply = get_conversational_chat_reply(user_text)
+            await update.message.reply_text(reply)
+        except Exception as exc:
+            logger.error("Error handling message: %s", exc)
+            await update.message.reply_text("I encountered an unexpected error processing your request.")
+
+    async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = str(update.effective_user.id) if update.effective_user else ""
+        if not _is_user_allowed(user_id):
+            await update.message.reply_text("Unauthorized access.")
+            return
+        await update.message.reply_text("Voice message received! Use src.interfaces.telegram_bot for full audio transcription.")
+
     application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
-    
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.add_handler(MessageHandler(filters.VOICE, handle_voice))
-    
+
     print("Telegram Bot is running... Press Ctrl+C to stop.")
     application.run_polling()

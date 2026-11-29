@@ -1,7 +1,6 @@
-"""Desktop Helper: Provides cross-platform OS detection, desktop notifications,
-sleep prevention (wake-locks), and secure system interaction for macOS, Windows, Linux, and Android.
-"""
+"""Desktop Helper: Cross-platform OS detection, desktop notifications, sleep prevention, and safe system utilities."""
 import ctypes
+import logging
 import os
 import platform
 import re
@@ -9,6 +8,8 @@ import shutil
 import subprocess
 import sys
 from typing import Optional
+
+logger = logging.getLogger("JadBot.Desktop")
 
 
 def is_termux() -> bool:
@@ -36,14 +37,10 @@ def get_platform_name() -> str:
     return f"{system} OS"
 
 
-def set_terminal_title(title: str):
-    """
-    Sets the terminal window / tab title securely cross-platform.
-    Uses Windows API SetConsoleTitleW or ANSI escape sequences without invoking a shell.
-    """
+def set_terminal_title(title: str) -> None:
+    """Sets the terminal window title securely without invoking a shell or ANSI escape injection."""
     try:
-        # Strip newlines and control characters to prevent ANSI escape injection
-        clean_title = re.sub(r'[\r\n\x00-\x1f\x7f]', '', title)[:256]
+        clean_title = re.sub(r"[\r\n\x00-\x1f\x7f]", "", str(title or ""))[:256]
 
         if platform.system() == "Windows":
             windll = getattr(ctypes, "windll", None)
@@ -51,36 +48,31 @@ def set_terminal_title(title: str):
                 windll.kernel32.SetConsoleTitleW(clean_title)
                 return
 
-        # Unix / ANSI terminal escape sequence
-        sys.stdout.write(f"\033]0;{clean_title}\007")
-        sys.stdout.flush()
+        if sys.stdout and hasattr(sys.stdout, "write"):
+            sys.stdout.write(f"\033]0;{clean_title}\007")
+            sys.stdout.flush()
     except Exception:
         pass
 
 
-def show_desktop_notification(title: str, message: str):
-    """
-    Displays a native desktop banner/toast notification on macOS, Windows, Linux, or Android.
-    Hardened against command injection by using argument binding rather than shell string interpolation.
-    """
+def show_desktop_notification(title: str, message: str) -> None:
+    """Displays a native desktop banner/toast notification using safe argument binding and timeouts."""
     try:
-        # Sanitize length to prevent buffer overruns
-        clean_title = str(title)[:128]
-        clean_msg = str(message)[:256]
+        clean_title = re.sub(r"[\x00-\x1f\x7f]", "", str(title or ""))[:128]
+        clean_msg = re.sub(r"[\x00-\x1f\x7f]", "", str(message or ""))[:256]
 
-        # 1. Android Termux notification
         if is_termux() and shutil.which("termux-notification"):
             subprocess.run(
                 ["termux-notification", "--title", clean_title, "--content", clean_msg, "--priority", "high"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False
+                check=False,
+                timeout=5,
             )
             return
 
         system = platform.system()
 
-        # 2. macOS notification via AppleScript using run argv parameter binding
         if system == "Darwin" and shutil.which("osascript"):
             script = (
                 "on run argv\n"
@@ -91,11 +83,11 @@ def show_desktop_notification(title: str, message: str):
                 ["osascript", "-e", script, clean_title, clean_msg],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False
+                check=False,
+                timeout=5,
             )
             return
 
-        # 3. Windows notification via PowerShell using parameter binding ($args)
         if system == "Windows":
             ps_script = (
                 "[void] [System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); "
@@ -112,108 +104,97 @@ def show_desktop_notification(title: str, message: str):
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script, clean_title, clean_msg],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False
+                check=False,
+                timeout=8,
             )
             return
 
-        # 4. Linux desktop notification via notify-send
         if system == "Linux" and shutil.which("notify-send"):
             subprocess.run(
                 ["notify-send", "-u", "critical", clean_title, clean_msg],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False
+                check=False,
+                timeout=5,
             )
             return
-
     except Exception:
-        # Non-critical feature; fail silently
         pass
 
 
 class DesktopSleepPreventer:
-    """
-    Prevents desktop (macOS / Windows) from sleeping while the bot waits overnight for 6:00 AM.
-    - macOS: Spawns built-in `caffeinate` tied to current process PID.
-    - Windows: Uses Windows API `SetThreadExecutionState` via ctypes.
-    - Android: Uses `termux-wake-lock`.
-    """
+    """Prevents desktop (macOS / Windows / Android) from sleeping while waiting on schedules."""
 
     def __init__(self):
         self._caffeinate_proc: Optional[subprocess.Popen] = None
         self._is_active = False
 
-    def activate(self):
+    def activate(self) -> None:
         """Activates wake lock / sleep prevention."""
         if self._is_active:
             return
 
         try:
-            # 1. Android Termux
             if is_termux() and shutil.which("termux-wake-lock"):
-                subprocess.run(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
                 self._is_active = True
-                print("[WakeLock] Android Termux wake-lock active.")
+                logger.info("[WakeLock] Android Termux wake-lock active.")
                 return
 
             system = platform.system()
 
-            # 2. macOS Desktop: Caffeinate
             if system == "Darwin" and shutil.which("caffeinate"):
                 pid = str(os.getpid())
                 self._caffeinate_proc = subprocess.Popen(
                     ["caffeinate", "-dimsu", "-w", pid],
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
+                    stderr=subprocess.DEVNULL,
                 )
                 self._is_active = True
-                print("[WakeLock] macOS caffeinate active (prevents Mac sleep overnight).")
+                logger.info("[WakeLock] macOS caffeinate active.")
                 return
 
-            # 3. Windows Desktop: SetThreadExecutionState
             if system == "Windows":
-                try:
-                    windll = getattr(ctypes, "windll", None)
-                    if windll:
-                        ES_CONTINUOUS = 0x80000000
-                        ES_SYSTEM_REQUIRED = 0x00000001
-                        ES_DISPLAY_REQUIRED = 0x00000002
-                        windll.kernel32.SetThreadExecutionState(
-                            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-                        )
-                        self._is_active = True
-                        print("[WakeLock] Windows SetThreadExecutionState active (prevents PC sleep overnight).")
-                        return
-                except Exception as e:
-                    print(f"[WakeLock Notice]: Could not set Windows execution state: {e}")
+                windll = getattr(ctypes, "windll", None)
+                if windll:
+                    ES_CONTINUOUS = 0x80000000
+                    ES_SYSTEM_REQUIRED = 0x00000001
+                    ES_DISPLAY_REQUIRED = 0x00000002
+                    windll.kernel32.SetThreadExecutionState(
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                    )
+                    self._is_active = True
+                    print("[WakeLock] Windows SetThreadExecutionState active (prevents PC sleep overnight).")
+                    return
+        except Exception as exc:
+            logger.debug("[WakeLock Notice]: %s", exc)
 
-        except Exception as e:
-            print(f"[WakeLock Notice]: {e}")
-
-    def deactivate(self):
-        """Deactivates sleep prevention and restores default power behavior."""
+    def deactivate(self) -> None:
+        """Deactivates sleep prevention and cleanly reaps child processes."""
         if not self._is_active:
             return
 
         try:
-            # Android
             if is_termux() and shutil.which("termux-wake-unlock"):
-                subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
-            # macOS
             if self._caffeinate_proc:
-                self._caffeinate_proc.terminate()
+                proc = self._caffeinate_proc
                 self._caffeinate_proc = None
-
-            # Windows
-            if platform.system() == "Windows":
                 try:
-                    windll = getattr(ctypes, "windll", None)
-                    if windll:
-                        ES_CONTINUOUS = 0x80000000
-                        windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
+
+            if platform.system() == "Windows":
+                windll = getattr(ctypes, "windll", None)
+                if windll:
+                    ES_CONTINUOUS = 0x80000000
+                    windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
         except Exception:
             pass
         finally:

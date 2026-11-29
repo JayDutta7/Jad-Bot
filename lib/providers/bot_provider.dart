@@ -10,10 +10,10 @@ class BotNotifier extends Notifier<BotStatusState> {
   Timer? _pollingTimer;
   Timer? _clapConfirmTimer;
   final List<DateTime> _recentClaps = [];
+  String _apiToken = '';
 
   @override
   BotStatusState build() {
-    // Start background sync / polling with backend
     _startPolling();
     ref.onDispose(() {
       _inactivityTimer?.cancel();
@@ -33,6 +33,20 @@ class BotNotifier extends Notifier<BotStatusState> {
     );
   }
 
+  Map<String, String> _buildHeaders({bool isJson = false}) {
+    final headers = <String, String>{};
+    if (isJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (_apiToken.isNotEmpty) {
+      headers['X-JAD-Token'] = _apiToken;
+    }
+    return headers;
+  }
+
+  void setApiToken(String token) {
+    _apiToken = token.trim();
+  }
 
   void _startPolling() {
     _pollingTimer?.cancel();
@@ -55,7 +69,7 @@ class BotNotifier extends Notifier<BotStatusState> {
   Future<void> checkServerHealth() async {
     try {
       final uri = Uri.parse('${state.serverUrl}/api/status');
-      final res = await http.get(uri).timeout(const Duration(seconds: 2));
+      final res = await http.get(uri, headers: _buildHeaders()).timeout(const Duration(seconds: 2));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final agentState = data['agent_state'] as String? ?? 'idle';
@@ -65,11 +79,21 @@ class BotNotifier extends Notifier<BotStatusState> {
         if (agentState == 'speaking') act = AgentActivity.speaking;
         if (agentState == 'ringing') act = AgentActivity.ringing;
 
-        final isStandby = data['mode'] == 'STANDBY';
+        final serverMode = data['mode'] as String?;
+        BotMode updatedMode = state.mode;
+        if (serverMode == 'STANDBY') updatedMode = BotMode.standby;
+        if (serverMode == 'ACTIVE') updatedMode = BotMode.active;
+        if (serverMode == 'ALARM' || data['is_ringing'] == true) updatedMode = BotMode.alarm;
+
+        final alarmHour = data['alarm_hour'] as int? ?? state.alarmHour;
+        final alarmMinute = data['alarm_minute'] as int? ?? state.alarmMinute;
+
         state = state.copyWith(
           isConnected: true,
           activity: act,
-          mode: isStandby ? BotMode.standby : state.mode,
+          mode: updatedMode,
+          alarmHour: alarmHour,
+          alarmMinute: alarmMinute,
         );
       } else {
         state = state.copyWith(isConnected: false);
@@ -86,15 +110,22 @@ class BotNotifier extends Notifier<BotStatusState> {
     checkServerHealth();
   }
 
-  void setAlarmTime(int hour, int minute) {
+  Future<void> setAlarmTime(int hour, int minute) async {
     state = state.copyWith(
       alarmHour: hour,
       alarmMinute: minute,
     );
     _addBotMessage('Daily alarm scheduled for ${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}.');
+    try {
+      final uri = Uri.parse('${state.serverUrl}/api/set-alarm-time');
+      await http.post(
+        uri,
+        headers: _buildHeaders(isJson: true),
+        body: jsonEncode({'hour': hour, 'minute': minute}),
+      ).timeout(const Duration(seconds: 2));
+    } catch (_) {}
   }
 
-  /// Clap Trigger Simulator (detects exactly 3 claps within 2s with >0.15s min gap)
   void recordClap() {
     if (state.mode != BotMode.standby) return;
 
@@ -104,7 +135,6 @@ class BotNotifier extends Notifier<BotStatusState> {
     if (_recentClaps.isNotEmpty) {
       final last = _recentClaps.last;
       if (now.difference(last).inMilliseconds < 150) {
-        // Debounce / too fast
         return;
       }
     }
@@ -115,12 +145,10 @@ class BotNotifier extends Notifier<BotStatusState> {
     _clapConfirmTimer?.cancel();
     _clapConfirmTimer = Timer(const Duration(milliseconds: 800), () {
       if (_recentClaps.length == 3) {
-        // EXACTLY 3 CLAPS -> WAKE UP!
         _recentClaps.clear();
         state = state.copyWith(clapCount: 0);
         wakeUp('Detected EXACTLY 3 claps! Switching to ACTIVE mode.');
       } else {
-        // Reject 1, 2, or 4+
         final count = _recentClaps.length;
         _recentClaps.clear();
         state = state.copyWith(clapCount: 0);
@@ -129,8 +157,6 @@ class BotNotifier extends Notifier<BotStatusState> {
     });
   }
 
-  /// Voice Command Wake Trigger:
-  /// "Hello, Jad", "Hi, Jad", "Wakeup, Jad", "Hey, Jad", "Jad"
   void checkVoiceWakePhrase(String phrase) {
     final clean = phrase.toLowerCase().replaceAll(RegExp(r'[^\w\s]'), '').trim();
     final wakeCommands = [
@@ -161,11 +187,8 @@ class BotNotifier extends Notifier<BotStatusState> {
     _addBotMessage('Hello Boss, JAD is awake. How can I help you?');
 
     resetInactivityTimer();
-
-    // Notify backend if online
     _notifyBackend('/api/wake');
 
-    // Switch to listening after greeting
     Future.delayed(const Duration(seconds: 2), () {
       if (state.mode == BotMode.active) {
         state = state.copyWith(activity: AgentActivity.listening);
@@ -188,7 +211,6 @@ class BotNotifier extends Notifier<BotStatusState> {
     _notifyBackend('/api/sleep');
   }
 
-
   void triggerAlarm() {
     state = state.copyWith(
       mode: BotMode.alarm,
@@ -196,6 +218,7 @@ class BotNotifier extends Notifier<BotStatusState> {
       lastMessage: '🌅 ALARM RINGING! Good morning Boss!',
     );
     _addBotMessage('🚨 ALARM TRIGGERED! Time to wake up!');
+    _notifyBackend('/api/test-alarm');
   }
 
   void dismissAlarm() {
@@ -206,17 +229,17 @@ class BotNotifier extends Notifier<BotStatusState> {
     );
     _addBotMessage('Alarm dismissed. Switching to active assistant mode.');
     resetInactivityTimer();
+    _notifyBackend('/api/stop-alarm');
   }
 
   Future<void> sendUserMessage(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return;
 
-    // Check sleep command
     final lower = trimmed.toLowerCase().replaceAll(RegExp(r'[^\w\s]'), '');
     if (lower.contains('hey hero go to sleep') || lower == 'go to sleep' || lower == 'sleep') {
       _addUserMessage(trimmed);
-      goToSleep('Voice command: "hey hero, go to sleep"');
+      goToSleep('Voice command: "go to sleep"');
       return;
     }
 
@@ -226,19 +249,17 @@ class BotNotifier extends Notifier<BotStatusState> {
       return;
     }
 
-    // In ACTIVE mode
     _addUserMessage(trimmed);
     resetInactivityTimer();
     state = state.copyWith(activity: AgentActivity.thinking);
 
-    // Try posting to local Jad-Bot server
     try {
       final uri = Uri.parse('${state.serverUrl}/api/chat');
       final res = await http.post(
         uri,
-        headers: {'Content-Type': 'application/json'},
+        headers: _buildHeaders(isJson: true),
         body: jsonEncode({'message': trimmed}),
-      ).timeout(const Duration(seconds: 4));
+      ).timeout(const Duration(seconds: 6));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -252,13 +273,10 @@ class BotNotifier extends Notifier<BotStatusState> {
         });
         return;
       }
-    } catch (_) {
-      // Fallback to local intelligent processing
-    }
+    } catch (_) {}
 
-    // Built-in intelligent fallback
     final reply = _generateLocalReply(trimmed);
-    await Future.delayed(const Duration(milliseconds: 600));
+    await Future.delayed(const Duration(milliseconds: 400));
     _addBotMessage(reply);
     state = state.copyWith(activity: AgentActivity.speaking);
     Future.delayed(const Duration(seconds: 2), () {
@@ -271,15 +289,15 @@ class BotNotifier extends Notifier<BotStatusState> {
   String _generateLocalReply(String query) {
     final q = query.toLowerCase();
     if (q.contains('news') || q.contains('headlines')) {
-      return 'Here are today\'s top headlines: Markets reach record highs amid tech expansion, and renewable energy adoption increases worldwide.';
+      return 'Live news feeds are currently unavailable because the JAD backend is offline.';
     } else if (q.contains('weather') || q.contains('temperature')) {
-      return 'Currently in Kolkata: 28°C with pleasant skies, humidity 62%, wind 9 km/h.';
+      return 'Live weather telemetry is currently unavailable while offline. Connect to the JAD backend server for updates.';
     } else if (q.contains('alarm') || q.contains('wake up time')) {
-      return 'Your next daily alarm is set for ${state.alarmHour.toString().padLeft(2, '0')}:${state.alarmMinute.toString().padLeft(2, '0')} AM.';
+      return 'Your next daily alarm is set for ${state.alarmHour.toString().padLeft(2, '0')}:${state.alarmMinute.toString().padLeft(2, '0')}.';
     } else if (q.contains('who are you') || q.contains('hero')) {
-      return 'I am JAD Hero, your dual-trigger AI morning assistant and smart agent.';
+      return 'I am JAD, your autonomous AI morning assistant and smart agent.';
     } else {
-      return 'Command received: "$query". All systems running smoothly Boss!';
+      return 'Backend server unreachable. Command "$query" could not be processed remotely.';
     }
   }
 
@@ -309,10 +327,9 @@ class BotNotifier extends Notifier<BotStatusState> {
   Future<void> _notifyBackend(String path) async {
     try {
       final uri = Uri.parse('${state.serverUrl}$path');
-      await http.post(uri).timeout(const Duration(seconds: 1));
+      await http.post(uri, headers: _buildHeaders()).timeout(const Duration(seconds: 2));
     } catch (_) {}
   }
 }
 
-/// Global Riverpod Provider for Bot State
 final botStateProvider = NotifierProvider<BotNotifier, BotStatusState>(BotNotifier.new);

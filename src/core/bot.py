@@ -1,36 +1,37 @@
+"""Core Bot Engine: Orchestrates scheduling, persisted alarms, snooze, voice interaction, and routines."""
+import logging
 import re
+import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from src.audio.alarm import AlarmController
-from src.audio.voice import VoiceEngine
+from src.audio.voice import VoiceEngine, get_voice
 from src.core.config import (
     ALARM_HOUR,
     ALARM_MINUTE,
-    GREETING_RESPONSE,
-    GREETING_TRIGGER,
+    CLAP_COUNT,
+    CLAP_MIN_GAP,
+    CLAP_THRESHOLD,
+    CLAP_WAKE_ENABLED,
+    CLAP_WINDOW,
+    DEFAULT_SNOOZE_MINUTES,
     GREETING_TRIGGERS,
+    INACTIVITY_TIMEOUT,
+    MAX_ALARM_RING_SECONDS,
     SUNDAY_ALARM_HOUR,
     SUNDAY_ALARM_MINUTE,
     TIMEZONE,
     USER_TITLE,
     WAKE_RESPONSE,
-    WAKE_WORDS,
     get_greeting_response,
     get_time_of_day,
     get_time_of_day_greeting,
     get_welcome_greeting,
-    WAKE_PHRASE,
-    WAKE_COMMANDS,
-    CLAP_WAKE_ENABLED,
-    CLAP_COUNT,
-    CLAP_THRESHOLD,
-    CLAP_MIN_GAP,
-    CLAP_WINDOW,
-    INACTIVITY_TIMEOUT,
 )
+from src.data.database import get_db
 from src.platform_util.desktop import (
     DesktopSleepPreventer,
     get_platform_name,
@@ -40,36 +41,69 @@ from src.platform_util.desktop import (
 from src.services.news import get_morning_news_speech
 from src.services.weather import get_current_weather
 
+logger = logging.getLogger("JadBot.Core")
+
 
 class WakeUpBot:
-    """Manages scheduling, alarm ringer, voice interaction, and morning news briefings."""
+    """Manages persisted alarm scheduling, snooze, voice interaction, and morning briefings."""
 
-    def __init__(self):
+    def __init__(self, db_path: Optional[str] = None, voice: Optional[VoiceEngine] = None):
         self.tz = ZoneInfo(TIMEZONE)
+        self.db = get_db(db_path)
         self.alarm = AlarmController()
-        self.voice = VoiceEngine()
+        self.voice = voice or get_voice()
         self.sleep_preventer = DesktopSleepPreventer()
         self.platform_name = get_platform_name()
-        # Custom user-defined alarm override (if None, follows 6:30 AM weekdays / 7:00 AM Sunday)
-        self.custom_alarm_hour: Optional[int] = None
-        self.custom_alarm_minute: Optional[int] = None
-        
-        # [WAKE-SYSTEM] State tracking
-        import threading
+
+        # Thread-safety locks and lifecycle controls
+        self._state_lock = threading.RLock()
+        self._alarm_config_lock = threading.RLock()
+        self._routine_lock = threading.Lock()
+        self._routine_active = False
+
         self.state = "INIT"
         self.wake_event = threading.Event()
-        self.claps = []
-        
-        # Initialize new services
+        self._stop_event = threading.Event()
+        self.claps: list = []
+
+        # Persisted alarm override & snooze state
+        self.custom_alarm_hour: Optional[int] = None
+        self.custom_alarm_minute: Optional[int] = None
+        self.snooze_until: Optional[datetime] = None
+        self._snooze_timer: Optional[threading.Timer] = None
+        self._last_triggered_alarm_key: Optional[str] = None
+        self._load_persisted_alarm_state()
+
         self._init_services()
 
-    def _init_services(self):
-        """Initialize all optional advanced services."""
+    def _load_persisted_alarm_state(self) -> None:
+        """Restores custom alarm settings, snooze target, and duplicate guard key from SQLite."""
+        try:
+            settings = self.db.get_alarm_settings()
+            self.custom_alarm_hour = settings.get("custom_hour")
+            self.custom_alarm_minute = settings.get("custom_minute")
+            self._last_triggered_alarm_key = settings.get("last_triggered_key")
+
+            raw_snooze = settings.get("snooze_until")
+            if raw_snooze:
+                parsed = datetime.fromisoformat(raw_snooze)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=self.tz)
+                if parsed > self.get_current_time():
+                    self.snooze_until = parsed
+                    self._schedule_snooze_timer(parsed)
+                else:
+                    self.db.set_snooze_until(None)
+        except Exception as exc:
+            logger.warning("[Bot] Could not load persisted alarm settings: %s", exc)
+
+    def _init_services(self) -> None:
+        """Initialize all optional advanced services gracefully."""
         try:
             from src.services.reminders import ReminderService
             self.reminders = ReminderService(alert_callback=self._reminder_callback)
-        except Exception as e:
-            print(f"Reminders disabled: {e}")
+        except Exception as exc:
+            logger.info("Reminders disabled: %s", exc)
             self.reminders = None
 
         try:
@@ -108,32 +142,34 @@ class WakeUpBot:
         except Exception:
             self.rag = None
 
-    def _reminder_callback(self, reminder_id: int, task_text: str):
+    def _reminder_callback(self, reminder_id: int, task_text: str) -> None:
         """Callback when a scheduled reminder is triggered."""
         self.alarm.start_ringing()
-        self.voice.speak(f"Reminder alert! {USER_TITLE}, you asked me to remind you to: {task_text}")
-        self.alarm.stop_ringing()
+        try:
+            self.voice.speak(f"Reminder alert! {USER_TITLE}, you asked me to remind you to: {task_text}")
+        finally:
+            self.alarm.stop_ringing()
 
     def speak_welcome_greeting(self, blocking: bool = True) -> str:
-        """Speaks the opening greeting based on local time: 'Good morning/noon/afternoon/evening Boss, how may I help you?'"""
+        """Speaks the opening greeting based on local time."""
         welcome_text = get_welcome_greeting(self.get_current_time())
         self.voice.speak(welcome_text, blocking=blocking)
         return welcome_text
 
     def check_wake_word(self, user_text: str) -> Optional[str]:
-        """Checks if user text triggers the wake word ('Hello Jad') and returns activation reply."""
+        """Checks if user text triggers the wake word and returns activation reply."""
         if self.voice.is_wake_word(user_text):
             return WAKE_RESPONSE
         return None
 
     def execute_voice_command(self, command: str) -> str:
         """Executes a voice command and returns the reply text."""
-        cleaned = command.lower().strip()
+        cleaned = str(command or "").lower().strip()
         if any(w in cleaned for w in ["news", "headline", "headlines", "latest"]):
             return get_morning_news_speech()
         elif any(w in cleaned for w in ["weather", "temperature", "forecast"]):
             weather_data = get_current_weather()
-            return weather_data.get("spoken_text", "Weather is clear.")
+            return weather_data.get("spoken_text", "Weather telemetry is currently unavailable.")
         elif any(w in cleaned for w in ["tasks", "todo", "reminder", "reminders"]):
             if hasattr(self, "reminders") and self.reminders:
                 tasks = self.reminders.list_pending_reminders()
@@ -146,102 +182,150 @@ class WakeUpBot:
             return get_conversational_chat_reply(command)
 
     def get_current_time(self) -> datetime:
-        """Returns current localized datetime in GMT +5:30."""
+        """Returns current localized datetime in configured timezone (GMT+5:30)."""
         return datetime.now(self.tz)
 
     def get_alarm_time_for_date(self, target_date) -> Tuple[int, int, str]:
-        """
-        Determines the alarm hour, minute, and schedule description for a given date.
-        If a custom alarm time is set by the user, that overrides default schedules.
-        Otherwise:
-          - Sunday (target_date.weekday() == 6): SUNDAY_ALARM_HOUR : SUNDAY_ALARM_MINUTE (7:00 AM)
-          - Mon-Sat: ALARM_HOUR : ALARM_MINUTE (6:30 AM)
-        """
-        if self.custom_alarm_hour is not None and self.custom_alarm_minute is not None:
-            period = "AM" if self.custom_alarm_hour < 12 else "PM"
-            h12 = self.custom_alarm_hour % 12 or 12
-            return (
-                self.custom_alarm_hour,
-                self.custom_alarm_minute,
-                f"Custom Alarm ({h12}:{self.custom_alarm_minute:02d} {period})"
-            )
+        """Determines alarm hour, minute, and schedule description for a given date."""
+        with self._alarm_config_lock:
+            if self.custom_alarm_hour is not None and self.custom_alarm_minute is not None:
+                period = "AM" if self.custom_alarm_hour < 12 else "PM"
+                h12 = self.custom_alarm_hour % 12 or 12
+                return (
+                    self.custom_alarm_hour,
+                    self.custom_alarm_minute,
+                    f"Custom Alarm ({h12}:{self.custom_alarm_minute:02d} {period})",
+                )
 
-        if target_date.weekday() == 6:  # Sunday
+        if target_date.weekday() == 6:
             return (SUNDAY_ALARM_HOUR, SUNDAY_ALARM_MINUTE, "Sunday Schedule (7:00 AM)")
-        else:
-            return (ALARM_HOUR, ALARM_MINUTE, "Weekday Schedule (6:30 AM)")
+        return (ALARM_HOUR, ALARM_MINUTE, "Weekday Schedule (6:30 AM)")
 
     def get_seconds_until_next_alarm(self) -> Tuple[float, datetime]:
-        """
-        Calculates precise seconds until next alarm in GMT+5:30.
-        Respects default 6:30 AM weekdays, 7:00 AM Sundays, and custom user overrides.
-        """
+        """Calculates precise seconds until next scheduled alarm or active snooze in GMT+5:30."""
         now = self.get_current_time()
 
-        # 1. Test today's alarm time
+        with self._alarm_config_lock:
+            if self.snooze_until is not None:
+                snooze_delta = (self.snooze_until - now).total_seconds()
+                if snooze_delta > 0:
+                    return snooze_delta, self.snooze_until
+
         h_today, m_today, _ = self.get_alarm_time_for_date(now.date())
-        target = now.replace(
-            hour=h_today,
-            minute=m_today,
-            second=0,
-            microsecond=0
-        )
+        target = datetime.combine(now.date(), dt_time(h_today, m_today), tzinfo=self.tz)
 
         if target > now:
-            delta = (target - now).total_seconds()
-            return delta, target
+            return (target - now).total_seconds(), target
 
-        # 2. Today's alarm has passed, calculate for tomorrow
         tomorrow = (now + timedelta(days=1)).date()
         h_tom, m_tom, _ = self.get_alarm_time_for_date(tomorrow)
-        target_tom = now.replace(
-            year=tomorrow.year,
-            month=tomorrow.month,
-            day=tomorrow.day,
-            hour=h_tom,
-            minute=m_tom,
-            second=0,
-            microsecond=0
-        )
-        delta = (target_tom - now).total_seconds()
-        return delta, target_tom
+        target_tom = datetime.combine(tomorrow, dt_time(h_tom, m_tom), tzinfo=self.tz)
+        return (target_tom - now).total_seconds(), target_tom
 
     def set_custom_alarm_time(self, hour: int, minute: int) -> str:
-        """Sets a user-defined custom alarm time and returns confirmation text."""
-        if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError(f"Invalid time: {hour:02d}:{minute:02d}")
-        self.custom_alarm_hour = hour
-        self.custom_alarm_minute = minute
-        period = "AM" if hour < 12 else "PM"
-        h12 = hour % 12 or 12
-        time_str = f"{h12}:{minute:02d} {period}"
+        """Sets and persists a user-defined custom alarm time."""
+        if isinstance(hour, bool) or isinstance(minute, bool):
+            raise ValueError("Hour and minute must be integers.")
+        h = int(hour)
+        m = int(minute)
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError(f"Invalid time: {h:02d}:{m:02d}")
+
+        with self._alarm_config_lock:
+            self.custom_alarm_hour = h
+            self.custom_alarm_minute = m
+            self.db.set_custom_alarm(h, m)
+            self.cancel_snooze()
+
+        period = "AM" if h < 12 else "PM"
+        h12 = h % 12 or 12
+        time_str = f"{h12}:{m:02d} {period}"
         return f"Alarm time has been updated to {time_str}, {USER_TITLE}."
 
     def reset_custom_alarm_time(self) -> str:
-        """Resets alarm schedule back to default (6:30 AM Mon-Sat, 7:00 AM Sun)."""
-        self.custom_alarm_hour = None
-        self.custom_alarm_minute = None
+        """Resets and persists alarm schedule back to default (6:30 AM Mon-Sat, 7:00 AM Sun)."""
+        with self._alarm_config_lock:
+            self.custom_alarm_hour = None
+            self.custom_alarm_minute = None
+            self.db.set_custom_alarm(None, None)
+            self.cancel_snooze()
         return f"Alarm schedule has been reset to default: 6:30 AM weekdays and 7:00 AM on Sundays, {USER_TITLE}."
 
+    def _schedule_snooze_timer(self, snooze_target: datetime) -> None:
+        if self._snooze_timer is not None:
+            self._snooze_timer.cancel()
+            self._snooze_timer = None
+
+        delay = max(0.1, (snooze_target - self.get_current_time()).total_seconds())
+
+        def _on_snooze_fire():
+            with self._alarm_config_lock:
+                self.snooze_until = None
+                self._snooze_timer = None
+                self.db.set_snooze_until(None)
+            if not self._stop_event.is_set():
+                with self._state_lock:
+                    self.state = "ALARM"
+                self.wake_event.set()
+                self.alarm.start_ringing(hour=snooze_target.hour, minute=snooze_target.minute)
+
+        timer = threading.Timer(delay, _on_snooze_fire)
+        timer.daemon = True
+        timer.name = "AlarmSnoozeTimer"
+        timer.start()
+        self._snooze_timer = timer
+
+    def snooze_alarm(self, minutes: int = DEFAULT_SNOOZE_MINUTES) -> str:
+        """Stops ringing and schedules a persistent snooze re-trigger after `minutes`."""
+        if isinstance(minutes, bool):
+            raise ValueError("Snooze minutes must be an integer.")
+        mins = int(minutes)
+        if not (1 <= mins <= 120):
+            raise ValueError("Snooze duration must be between 1 and 120 minutes.")
+
+        self.alarm.stop_ringing()
+        with self._alarm_config_lock:
+            snooze_dt = self.get_current_time() + timedelta(minutes=mins)
+            self.snooze_until = snooze_dt
+            self.db.set_snooze_until(snooze_dt.isoformat())
+            self._schedule_snooze_timer(snooze_dt)
+
+        time_str = snooze_dt.strftime("%I:%M %p")
+        return f"Alarm snoozed for {mins} minutes until {time_str}, {USER_TITLE}."
+
+    def cancel_snooze(self) -> None:
+        """Cancels any pending snooze timer and clears persisted snooze state."""
+        with self._alarm_config_lock:
+            if self._snooze_timer is not None:
+                self._snooze_timer.cancel()
+                self._snooze_timer = None
+            self.snooze_until = None
+            try:
+                self.db.set_snooze_until(None)
+            except Exception:
+                pass
+
+    def dismiss_alarm(self) -> str:
+        """Dismisses active alarm and clears pending snoozes."""
+        self.alarm.stop_ringing()
+        self.cancel_snooze()
+        greeting = get_time_of_day_greeting(self.get_current_time())
+        return f"Alarm silenced. {greeting} {USER_TITLE}!"
+
     def parse_alarm_time_command(self, text: str) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
-        """
-        Parses conversational user commands to change or reset alarm time.
-        Returns ('reset', None, None) or ('set', hour_24, minute) or None.
-        """
-        t = text.lower().strip()
+        """Parses conversational user commands to change or reset alarm time."""
+        t = str(text or "").lower().strip()
         if "reset" in t and ("alarm" in t or "schedule" in t or "default" in t or "time" in t):
             return ("reset", None, None)
         if "default alarm" in t or "default schedule" in t:
             return ("reset", None, None)
 
-        # Match phrases like:
-        # "set alarm to 7:30 am", "change alarm to 8 am", "wake me up at 6.30 am", "set alarm 7 am"
         match = re.search(
-            r'(?:alarm|wake me up|wake up|time)(?:.*?(?:to|at|for|\bis\b))?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?',
-            t
+            r"(?:alarm|wake me up|wake up|time)(?:.*?(?:to|at|for|\bis\b))?\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?",
+            t,
         )
         if not match:
-            match = re.search(r'\b(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b', t)
+            match = re.search(r"\b(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b", t)
 
         if match:
             h = int(match.group(1))
@@ -252,266 +336,300 @@ class WakeUpBot:
                 h += 12
             elif ampm == "am" and h == 12:
                 h = 0
-            elif ampm is None and 1 <= h <= 5:
-                # e.g., "set alarm to 5" in morning wake up context usually means 5 AM
-                pass
 
             if 0 <= h <= 23 and 0 <= m <= 59:
                 return ("set", h, m)
 
         return None
 
-    def trigger_morning_routine(self):
-        """Executes the alarm and conversational assistant workflow."""
-        set_terminal_title("⏰ 6:00 AM WAKE UP BOT - ALARM ACTIVE")
-        print("\n==========================================")
-        print(f"⏰ [WAKE UP BOT ACTIVATED] Time: {self.get_current_time().strftime('%d/%m/%Y %I:%M:%S %p %Z')}")
-        print(f"🖥️  Platform: {self.platform_name}")
-        print("==========================================")
+    def trigger_morning_routine(self) -> bool:
+        """Executes the alarm and conversational assistant workflow with concurrency protection."""
+        if not self._routine_lock.acquire(blocking=False):
+            logger.info("[Bot] Morning routine already running; skipping duplicate invocation.")
+            return False
 
-        # 1. Start ringing the device alarm
-        self.alarm.start_ringing()
-
-        # 2. Wait for user greeting to silence alarm
-        current_greeting = get_time_of_day_greeting(self.get_current_time())
-        tod = get_time_of_day(self.get_current_time())
-        print(f"[Bot] Waiting for greeting ('{current_greeting}') to silence alarm...")
-        greeted = False
-        start_time = time.time()
-
-        while not greeted:
-            user_input = self.voice.listen(f"Say '{current_greeting}' (or type and press Enter) to turn off the alarm: ")
-            cleaned = user_input.strip().lower()
-
-            if any(g in cleaned for g in GREETING_TRIGGERS) or any(t in cleaned for t in ["morning", "noon", "afternoon", "evening"]):
-                greeted = True
-                self.alarm.stop_ringing()
-            elif any(w in cleaned for w in ["stop", "off", "dismiss", "wake up", "quit"]):
-                greeted = True
-                self.alarm.stop_ringing()
-            elif cleaned == "":
-                greeted = True
-                self.alarm.stop_ringing()
-
-            # Prevent endless loop if unattended (timeout after 2 minutes)
-            if time.time() - start_time > 120:
-                print("[Bot] Alarm timeout reached.")
-                self.alarm.stop_ringing()
-                break
-
-        # 3. Respond with configured greeting based on current local time
-        set_terminal_title(f"🤖 JAD Assistant - {current_greeting}")
-        self.voice.speak(get_greeting_response(self.get_current_time()))
-
-        # 4. Assistant Interaction Loop (waits 10-15s for user command)
-        while True:
-            command = self.voice.listen(
-                f"What would you like me to do, {USER_TITLE}? (Waiting 15s for command, or 'that is all')",
-                timeout=15
-            )
-            cleaned_cmd = command.strip().lower()
-
-            if cleaned_cmd == "":
-                self.voice.speak(f"No command received. Going to standby now, {USER_TITLE}.")
-                break
-            elif any(keyword in cleaned_cmd for keyword in ["news", "headline", "headlines", "latest"]):
-                show_desktop_notification(f"📰 {current_greeting} News Briefing", "Fetching and reading today's top English headlines.")
-                self.voice.speak(f"Fetching the latest English news for you, {USER_TITLE}...")
-                speech_text = get_morning_news_speech()
-                self.voice.speak(speech_text)
-                self.voice.speak(f"Is there anything else I can help you with, {USER_TITLE}?")
-            elif any(keyword in cleaned_cmd for keyword in ["weather", "temperature", "forecast", "climate", "rain", "umbrella"]):
-                show_desktop_notification("⛅ Today's Weather", "Fetching today's weather forecast...")
-                self.voice.speak(f"Checking today's weather for you, {USER_TITLE}...")
-                weather_data = get_current_weather()
-                self.voice.speak(weather_data["spoken_text"])
-                self.voice.speak(f"Is there anything else I can help you with, {USER_TITLE}?")
-            elif any(keyword in cleaned_cmd for keyword in ["no", "that's all", "that is all", "stop", "exit", "thank you", "thanks", "bye"]):
-                self.voice.speak(f"Have an awesome and productive {tod} ahead, {USER_TITLE}!")
-                break
-            else:
-                self.voice.speak(
-                    f"I heard: '{command}'. You can ask me to 'read the latest news', or say 'that is all' to finish."
-                )
-
-        set_terminal_title("🌅 Wake Up Bot - Standby")
-        print("[Bot] Morning routine completed. Resuming daily watch.")
-
-    # [WAKE-SYSTEM] Background callback for Speech Recognition
-    def _speech_callback(self, recognizer, audio):
-        if self.state != "STANDBY": return
+        self._routine_active = True
         try:
-            import speech_recognition as sr
-            # Try recognize_google with Indian English first, fallback to standard
+            now = self.get_current_time()
+            h_today, m_today, _ = self.get_alarm_time_for_date(now.date())
+            trigger_key = f"{now.date().isoformat()}_{now.hour:02d}_{now.minute:02d}"
+            self._last_triggered_alarm_key = trigger_key
+            try:
+                self.db.set_last_triggered_alarm_key(trigger_key)
+            except Exception:
+                pass
+
+            set_terminal_title("⏰ WAKE UP BOT - ALARM ACTIVE")
+            print("\n==========================================")
+            print(f"⏰ [WAKE UP BOT ACTIVATED] Time: {now.strftime('%d/%m/%Y %I:%M:%S %p %Z')}")
+            print(f"🖥️  Platform: {self.platform_name}")
+            print("==========================================")
+
+            self.alarm.start_ringing(hour=h_today, minute=m_today)
+
+            current_greeting = get_time_of_day_greeting(self.get_current_time())
+            tod = get_time_of_day(self.get_current_time())
+            print(f"[Bot] Waiting for greeting ('{current_greeting}') to silence alarm...")
+            greeted = False
+            start_time = time.monotonic()
+
+            while not greeted and not self._stop_event.is_set():
+                if not self.alarm.is_ringing:
+                    greeted = True
+                    break
+
+                user_input = self.voice.listen(
+                    f"Say '{current_greeting}' (or type and press Enter) to turn off the alarm: ",
+                    timeout=15,
+                )
+                cleaned = user_input.strip().lower()
+
+                if any(g in cleaned for g in GREETING_TRIGGERS) or any(
+                    t in cleaned for t in ["morning", "noon", "afternoon", "evening"]
+                ):
+                    greeted = True
+                    self.alarm.stop_ringing()
+                elif any(w in cleaned for w in ["stop", "off", "dismiss", "wake up", "quit"]):
+                    greeted = True
+                    self.alarm.stop_ringing()
+                elif cleaned == "" and not self.voice.mic_available:
+                    greeted = True
+                    self.alarm.stop_ringing()
+
+                if time.monotonic() - start_time > MAX_ALARM_RING_SECONDS:
+                    logger.info("[Bot] Alarm timeout reached.")
+                    self.alarm.stop_ringing()
+                    break
+
+            if self._stop_event.is_set():
+                self.alarm.stop_ringing()
+                return True
+
+            set_terminal_title(f"🤖 JAD Assistant - {current_greeting}")
+            self.voice.speak(get_greeting_response(self.get_current_time()))
+
+            while not self._stop_event.is_set():
+                command = self.voice.listen(
+                    f"What would you like me to do, {USER_TITLE}? (Waiting 15s for command, or 'that is all')",
+                    timeout=15,
+                )
+                cleaned_cmd = command.strip().lower()
+
+                if cleaned_cmd == "":
+                    self.voice.speak(f"No command received. Going to standby now, {USER_TITLE}.")
+                    break
+                elif any(keyword in cleaned_cmd for keyword in ["news", "headline", "headlines", "latest"]):
+                    show_desktop_notification(
+                        f"📰 {current_greeting} News Briefing",
+                        "Fetching and reading today's top English headlines.",
+                    )
+                    self.voice.speak(f"Fetching the latest English news for you, {USER_TITLE}...")
+                    speech_text = get_morning_news_speech()
+                    self.voice.speak(speech_text)
+                    self.voice.speak(f"Is there anything else I can help you with, {USER_TITLE}?")
+                elif any(keyword in cleaned_cmd for keyword in ["weather", "temperature", "forecast", "climate", "rain", "umbrella"]):
+                    show_desktop_notification("⛅ Today's Weather", "Fetching today's weather forecast...")
+                    self.voice.speak(f"Checking today's weather for you, {USER_TITLE}...")
+                    weather_data = get_current_weather()
+                    self.voice.speak(weather_data["spoken_text"])
+                    self.voice.speak(f"Is there anything else I can help you with, {USER_TITLE}?")
+                elif any(keyword in cleaned_cmd for keyword in ["no", "that's all", "that is all", "stop", "exit", "thank you", "thanks", "bye"]):
+                    self.voice.speak(f"Have an awesome and productive {tod} ahead, {USER_TITLE}!")
+                    break
+                else:
+                    reply = self.execute_voice_command(command)
+                    self.voice.speak(reply)
+
+            set_terminal_title("🌅 Wake Up Bot - Standby")
+            logger.info("[Bot] Morning routine completed. Resuming daily watch.")
+            return True
+        finally:
+            self.alarm.stop_ringing()
+            self._routine_active = False
+            self._routine_lock.release()
+
+    def _speech_callback(self, recognizer, audio) -> None:
+        with self._state_lock:
+            if self.state != "STANDBY":
+                return
+        try:
+            import speech_recognition as sr  # type: ignore
             try:
                 text = recognizer.recognize_google(audio, language="en-IN").lower().strip()
             except Exception:
                 text = recognizer.recognize_google(audio).lower().strip()
 
-            print(f"\n[Mic Heard in Standby]: '{text}'", flush=True)
-
-            cleaned = re.sub(r'[^\w\s]', ' ', text.lower()).strip()
-            cleaned = re.sub(r'\s+', ' ', cleaned)
-
-            # Wake up on commands: "Hello, Jad", "Hi, Jad", "Wakeup, Jad", "Hey, Jad", "Jad"
-            # as well as individual wake words (hello, hi, hey, wakeup, wake up, jad)
-            wake_regex = r'\b(?:hello|hi|hey|wakeup|wake\s*up|jad|chad|jed|jet)\b'
-            is_wake = bool(re.search(wake_regex, cleaned))
-
-
-            if is_wake:
-                print(f"✨ [WakeWord Activated]: Detected command '{text}' -> Switching to ACTIVE!", flush=True)
-                self.state = "ACTIVE"
+            logger.debug("[Mic Heard in Standby]: '%s'", text)
+            if self.voice.is_wake_word(text):
+                logger.info("[WakeWord Activated]: Switching to ACTIVE mode.")
+                with self._state_lock:
+                    self.state = "ACTIVE"
                 self.wake_event.set()
-            else:
-                print(f"[Standby] Non-wake speech ignored: '{text}' (Say 'Hello, Jad' or 'Wake up, Jad')", flush=True)
-        except sr.UnknownValueError:
-            # Low audio / ambient noise where speech was not discernible
+        except Exception:
             pass
-        except sr.RequestError as e:
-            print(f"\n[STT Service Notice]: Google Speech API unreachable ({e})", flush=True)
-        except Exception as e:
-            print(f"\n[Speech Error in Standby]: {e}", flush=True)
 
-
-    # [WAKE-SYSTEM] Background callback for Clap Detection
-    def _clap_callback(self, audio_chunk, sample_width):
-        if not CLAP_WAKE_ENABLED or self.state != "STANDBY":
+    def _clap_callback(self, audio_chunk, sample_width) -> None:
+        if not CLAP_WAKE_ENABLED:
             return
+        with self._state_lock:
+            if self.state != "STANDBY":
+                return
         try:
-            import numpy as np
+            import numpy as np  # type: ignore
             audio_data = np.frombuffer(audio_chunk, dtype=np.int16)
-            peak = np.max(np.abs(audio_data))
+            peak = int(np.max(np.abs(audio_data)))
             now = time.time()
-            
+
             if peak > CLAP_THRESHOLD:
                 if not self.claps or (now - self.claps[-1]) > CLAP_MIN_GAP:
                     if self.claps and (now - self.claps[0]) > CLAP_WINDOW:
                         self.claps = [now]
                     else:
                         self.claps.append(now)
-                        
-            if len(self.claps) > 0 and (now - self.claps[-1]) > 0.8: # CLAP_CONFIRM_DELAY
+
+            if self.claps and (now - self.claps[-1]) > 0.8:
                 if len(self.claps) == CLAP_COUNT:
-                    print(f"\n[ClapDetector] Detected exactly {CLAP_COUNT} claps!")
-                    self.state = "ACTIVE"
+                    with self._state_lock:
+                        self.state = "ACTIVE"
                     self.wake_event.set()
-                elif len(self.claps) > CLAP_COUNT:
-                    print(f"\n[ClapDetector] Rejected: Detected {len(self.claps)} claps (too many).")
                 self.claps = []
-        except Exception as e:
+        except Exception:
             pass
 
-    # [WAKE-SYSTEM] Active Mode Loop
-    def _run_active_mode(self):
-        print("\n\n[State] Switching to ACTIVE mode...")
+    def _set_web_agent_state(self, new_state: str) -> None:
         try:
             from src.server.web import BotAPIServer
-            BotAPIServer.agent_state = "speaking"
-        except ImportError: pass
-        
+            BotAPIServer.set_agent_state(new_state)
+        except Exception:
+            pass
+
+    def _run_active_mode(self) -> None:
+        logger.info("[State] Switching to ACTIVE mode...")
+        self._set_web_agent_state("speaking")
         self.voice.speak(f"Hello {USER_TITLE}, JAD is awake. How can I help you?")
-        last_activity = time.time()
-        
-        try:
-            from src.server.web import BotAPIServer
-            BotAPIServer.agent_state = "listening"
-        except ImportError: pass
-        
-        while self.state == "ACTIVE":
-            time_passed = time.time() - last_activity
+        last_activity = time.monotonic()
+        self._set_web_agent_state("listening")
+
+        while self.state == "ACTIVE" and not self._stop_event.is_set():
+            time_passed = time.monotonic() - last_activity
             if time_passed > INACTIVITY_TIMEOUT:
-                print(f"\n[State] Inactivity timeout ({INACTIVITY_TIMEOUT}s) reached.")
+                logger.info("[State] Inactivity timeout (%ss) reached.", INACTIVITY_TIMEOUT)
                 self.voice.speak(f"Going to standby now, {USER_TITLE}.")
                 break
-                
-            cmd = self.voice.listen("Listening for command...", timeout=int(INACTIVITY_TIMEOUT - time_passed))
-            
+
+            remaining = max(1, int(INACTIVITY_TIMEOUT - time_passed))
+            cmd = self.voice.listen("Listening for command...", timeout=remaining)
             if not cmd:
                 continue
-                
-            last_activity = time.time()
-            cleaned = re.sub(r'[^\w\s]', '', cmd.lower().strip())
-            
+
+            last_activity = time.monotonic()
+            cleaned = re.sub(r"[^\w\s]", "", cmd.lower().strip())
+
             if any(phrase in cleaned for phrase in ["go to sleep", "sleep jad", "jad go to sleep", "sleep now"]):
                 self.voice.speak(f"Going to standby now, {USER_TITLE}.")
                 break
-                
-            print(f"[User]: {cmd}")
-            try:
-                from src.server.web import BotAPIServer
-                BotAPIServer.agent_state = "thinking"
-            except ImportError: pass
-            
+
+            self._set_web_agent_state("thinking")
             reply = self.execute_voice_command(cmd)
-            
             if reply:
-                try:
-                    from src.server.web import BotAPIServer
-                    BotAPIServer.agent_state = "speaking"
-                except ImportError: pass
+                self._set_web_agent_state("speaking")
                 self.voice.speak(reply)
-                
+            self._set_web_agent_state("listening")
+
+    def _check_due_alarm(self, scheduled_target: datetime) -> bool:
+        """Checks whether scheduled_target has been reached and hasn't already fired this minute."""
+        now = self.get_current_time()
+        if now < scheduled_target:
+            return False
+
+        trigger_key = f"{scheduled_target.date().isoformat()}_{scheduled_target.hour:02d}_{scheduled_target.minute:02d}"
+        if trigger_key == self._last_triggered_alarm_key:
+            return False
+
+        # Only trigger if within a 59-second window of target minute
+        if (now - scheduled_target).total_seconds() <= 60:
+            self._last_triggered_alarm_key = trigger_key
             try:
-                from src.server.web import BotAPIServer
-                BotAPIServer.agent_state = "listening"
-            except ImportError: pass
+                self.db.set_last_triggered_alarm_key(trigger_key)
+            except Exception:
+                pass
+            return True
+        return False
 
-
-    def run_scheduler(self, prevent_sleep: bool = True):
-        """Continuously monitors time and triggers routine every day at 6:00 AM IST."""
-        set_terminal_title("🌅 Wake Up Bot - Monitoring (Daily 6:00 AM IST)")
+    def run_scheduler(self, prevent_sleep: bool = True) -> None:
+        """Continuously monitors time, wakes on voice/API events, and fires daily alarm accurately."""
+        set_terminal_title("🌅 Wake Up Bot - Monitoring")
         print("\n==========================================")
         print("🌅 Wake Up & Morning Assistant Bot")
         print(f"🖥️  Platform: {self.platform_name}")
         print(f"🌐 Timezone: {TIMEZONE} (GMT+5:30)")
-        print(f"⏰ Daily Wake-Up Time: {ALARM_HOUR:02d}:{ALARM_MINUTE:02d} AM IST")
+        h_today, m_today, desc = self.get_alarm_time_for_date(self.get_current_time().date())
+        print(f"⏰ Next Alarm Schedule: {h_today:02d}:{m_today:02d} ({desc})")
         print("==========================================\n")
 
         if prevent_sleep:
             self.sleep_preventer.activate()
 
-        # [WAKE-SYSTEM] Start STANDBY listeners
-        print("\n[System] Entering STANDBY mode. Listening ONLY for wake commands: 'Hello, Jad', 'Hi, Jad', 'Wakeup, Jad', 'Hey, Jad', 'Jad'...")
-        self.state = "STANDBY"
+        with self._state_lock:
+            self.state = "STANDBY"
         self.voice.start_standby_listening(self._speech_callback, self._clap_callback)
-        
+
         try:
-            while True:
-                # 1. Wait for wake event OR alarm timeout
+            while not self._stop_event.is_set():
                 seconds_remaining, next_target = self.get_seconds_until_next_alarm()
-                timeout = min(seconds_remaining, 1.0) # Check events every second
-                
-                event_triggered = self.wake_event.wait(timeout=max(0.1, timeout))
-                
+                wait_timeout = max(0.1, min(seconds_remaining, 1.0))
+
+                event_triggered = self.wake_event.wait(timeout=wait_timeout)
+                if self._stop_event.is_set():
+                    break
+
                 if event_triggered:
                     self.wake_event.clear()
-                    # Stop background listening to release microphone for active mode
                     self.voice.stop_standby_listening()
-                    
-                    if self.state == "ACTIVE":
-                        self._run_active_mode()
-                    elif self.state == "ALARM":
-                        self.trigger_morning_routine()
-                        
-                    # Return to standby
-                    self.state = "STANDBY"
-                    print("\n[System] Returning to STANDBY. Listening ONLY for wake commands: 'Hello, Jad', 'Hi, Jad', 'Wakeup, Jad', 'Hey, Jad', 'Jad'...")
 
-                    try:
-                        from src.server.web import BotAPIServer
-                        BotAPIServer.agent_state = "idle"
-                    except ImportError:
-                        pass
+                    with self._state_lock:
+                        cur_state = self.state
+
+                    if cur_state == "ACTIVE":
+                        self._run_active_mode()
+                    elif cur_state == "ALARM":
+                        self.trigger_morning_routine()
+
+                    if self._stop_event.is_set():
+                        break
+
+                    with self._state_lock:
+                        self.state = "STANDBY"
+                    self._set_web_agent_state("idle")
                     self.claps = []
                     self.voice.start_standby_listening(self._speech_callback, self._clap_callback)
                 else:
-                    # Timeout reached, check if we need to ring alarm
-                    seconds_remaining, _ = self.get_seconds_until_next_alarm()
-                    if seconds_remaining <= 0:
-                        self.state = "ALARM"
+                    if self._check_due_alarm(next_target):
+                        with self._state_lock:
+                            self.state = "ALARM"
                         self.wake_event.set()
         finally:
-            self.voice.stop_standby_listening()
-            if prevent_sleep:
-                self.sleep_preventer.deactivate()
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        """Gracefully stops scheduler, alarms, audio, reminders, and sleep locks."""
+        self._stop_event.set()
+        self.wake_event.set()
+        self.cancel_snooze()
+        try:
+            self.alarm.shutdown()
+        except Exception:
+            pass
+        try:
+            self.voice.shutdown()
+        except Exception:
+            pass
+        if getattr(self, "reminders", None) is not None and hasattr(self.reminders, "shutdown"):
+            try:
+                self.reminders.shutdown()
+            except Exception:
+                pass
+        try:
+            self.sleep_preventer.deactivate()
+        except Exception:
+            pass
